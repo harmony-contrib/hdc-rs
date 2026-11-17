@@ -185,6 +185,9 @@ fn windows_mutex_name(tmp_dir: &Path) -> Vec<u16> {
 }
 
 #[cfg(unix)]
+// `libc::F_WRLCK` is `i32` on Linux but `i16` on macOS/BSD, so the cast is
+// required on some targets and redundant on others.
+#[allow(clippy::unnecessary_cast)]
 fn try_fcntl_wrlck(file: &File) -> std::io::Result<bool> {
     use std::os::unix::io::AsRawFd;
     let fl = libc::flock {

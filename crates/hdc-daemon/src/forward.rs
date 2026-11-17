@@ -952,7 +952,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_forward_hook_passes_scm_rights_fd_for_jdwp_and_ark() {
-        use crate::aux::JdwpProcessRegistrar;
+        use crate::daemon_aux::JdwpProcessRegistrar;
         use std::os::unix::net::UnixStream as StdUnixStream;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

@@ -10,4 +10,4 @@ auxiliary library equivalents.
 - `providers` — Pluggable traits (`SystemPropertyProvider`, `AuthConfirmProvider`, `BmExecutor`, `FlashBackend`) with in-memory & system defaults
 - `jdwp` & `forward` — `ohjpid-control` listener, `track-jpid`, and `SCM_RIGHTS` debugger FD passing for `jdwp:` / `ark:` forwarding
 - `transports` — `DaemonTcpListener`, UDP discovery responder, `DaemonUartListener`, Linux FunctionFS descriptors, and OpenHarmony container bridge transport
-- `aux` — `JdwpProcessRegistrar`, `CredentialServer`, `UserPermitClient`, and `SudoEnvSanitizer`
+- `daemon_aux` — `JdwpProcessRegistrar`, `CredentialServer`, `UserPermitClient`, and `SudoEnvSanitizer`
