@@ -1,0 +1,29 @@
+[package]
+name = "hdc-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["openharmony", "harmonyos", "hdc", "hdcd", "daemon"]
+categories = ["development-tools::debugging", "os"]
+description = "Pure-Rust OpenHarmony Device Connector daemon (hdcd) and on-device auxiliary helpers"
+
+[dependencies]
+hdc-proto.workspace = true
+hdc-core.workspace = true
+tokio.workspace = true
+
+rsa.workspace = true
+pkcs8.workspace = true
+rand.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+log.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
