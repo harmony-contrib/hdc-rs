@@ -1563,7 +1563,12 @@ mod tests {
 
     fn ensure_isolated_home() {
         let dir = TEST_HOME.get_or_init(|| {
+            // Short path keeps Unix socket paths under the macOS sun_path limit;
+            // Windows has no `/tmp` and uses the platform temp directory instead.
+            #[cfg(target_os = "macos")]
             let dir = TempDir::new_in("/tmp").unwrap();
+            #[cfg(not(target_os = "macos"))]
+            let dir = TempDir::new().unwrap();
             std::env::set_var("HOME", dir.path());
             std::env::set_var("TMPDIR", dir.path());
             dir

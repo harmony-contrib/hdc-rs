@@ -543,8 +543,11 @@ fn run_rust_client_to_cpp_server_case(encrypt_channel: bool) {
         );
         tc_txt = output_text(&tc);
     }
+    // A retry after a successful-but-unreported first attempt reports
+    // "Target is connected, repeat operation"; both outcomes mean the session
+    // is up, which is what this test needs before issuing task commands.
     assert!(
-        tc_txt.contains("Connect OK"),
+        tc_txt.contains("Connect OK") || tc_txt.contains("Target is connected, repeat operation"),
         "tconn(enc={encrypt_channel})={tc_txt:?}"
     );
 

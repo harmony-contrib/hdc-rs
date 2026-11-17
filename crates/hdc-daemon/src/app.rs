@@ -244,8 +244,8 @@ pub fn has_command_injection(input: &str) -> bool {
     input.chars().any(|c| {
         matches!(
             c,
-            ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\\' | '!' | '\n' | '\r'
-        )
+            ';' | '|' | '&' | '$' | '`' | '>' | '<' | '!' | '\n' | '\r'
+        ) || (c == '\\' && !cfg!(windows))
     })
 }
 
@@ -285,9 +285,17 @@ mod tests {
     #[test]
     fn injection_filter_covers_upstream_metacharacters() {
         for bad in [
-            "a;b", "a|b", "a&b", "a$b", "a`b", "a>b", "a<b", "a\\b", "a!b", "a\nb", "a\rb",
+            "a;b", "a|b", "a&b", "a$b", "a`b", "a>b", "a<b", "a!b", "a\nb", "a\rb",
         ] {
             assert!(has_command_injection(bad), "expected rejection: {bad:?}");
+        }
+        // `\` is a shell metacharacter upstream (OHOS paths use `/`), but it is the
+        // Windows path separator, so Windows targets must accept it.
+        if cfg!(windows) {
+            assert!(!has_command_injection(r"a\b"));
+            assert!(!has_command_injection(r"C:\data\a.hap"));
+        } else {
+            assert!(has_command_injection(r"a\b"));
         }
         for ok in ["com.example.app", "-r", "/data/local/tmp/a.hap", "a b"] {
             assert!(!has_command_injection(ok), "unexpected rejection: {ok:?}");
