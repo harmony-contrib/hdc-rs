@@ -52,10 +52,14 @@ clap = { version = "4", features = ["derive"] }
 # Pure-Rust cross-platform USB host transport
 nusb = "0.1"
 
+# UDP socket options (SO_REUSEADDR for LAN discovery)
+socket2 = "0.6"
+
 # Platform-specific system APIs
 libc = "0.2"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_IO",
     "Win32_System_Threading",
     "Win32_System_Console",

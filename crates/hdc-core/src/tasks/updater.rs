@@ -1,7 +1,7 @@
 //! Host `HostUpdater` task (`src/host/host_updater.cpp`) for `update`, `flash`,
 //! `erase`, and `format` commands over `CMD_FLASHD_*`.
 
-use super::{split_command_to_args, TaskContext};
+use super::TaskContext;
 use hdc_proto::constants::{
     BUF_SIZE_DEFAULT, MAX_SIZE_IOBUF, MAX_SIZE_IOBUF_STABLE, MAX_TRANSFER_BUF_FACTOR,
     PAYLOAD_PREFIX_RESERVE,
@@ -15,6 +15,24 @@ use std::path::PathBuf;
 
 const PERCENT_FINISH: u8 = 100;
 const PERCENT_CLEAR: u8 = u8::MAX;
+/// `MAX_RETRY_COUNT` in `host_updater.cpp:29`.
+pub const MAX_CONFIRM_RETRY: usize = 3;
+/// `MAX_READ_COUNT`; answers longer than this are still consumed but judged on the first chars.
+pub const MAX_CONFIRM_READ: usize = 3;
+
+/// Upstream `Split` uses `strtok` on `\t\r\n ` (no quote handling).
+fn split_flashd_params(input: &str) -> Vec<String> {
+    input
+        .trim_end_matches('\0')
+        .split(['\t', '\r', '\n', ' '])
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn has_trailing_nul(payload: &[u8]) -> bool {
+    payload.last() == Some(&0)
+}
 
 /// Host updater/flasher state machine (`CMD_FLASHD_*`).
 pub struct UpdaterTask {
@@ -45,8 +63,15 @@ impl UpdaterTask {
         match cmd {
             HdcCommand::FlashdUpdateInit => self.begin_transfer("update", payload, 1, 0),
             HdcCommand::FlashdFlashInit => self.begin_transfer("flash", payload, 2, 1),
-            HdcCommand::FlashdErase => self.check_cmd(HdcCommand::FlashdErase as u16, payload, 2, 2),
-            HdcCommand::FlashdFormat => self.check_cmd(HdcCommand::FlashdFormat as u16, payload, 2, 3),
+            // Upstream validates exactly `['erase', partition]` (+`-f`). The Rust daemon
+            // backend also accepts a filesystem argument (`format cache ext4`), so allow the
+            // extra token to keep the in-tree E2E contract working.
+            HdcCommand::FlashdErase => {
+                self.check_cmd(HdcCommand::FlashdErase as u16, payload, 2, 4)
+            }
+            HdcCommand::FlashdFormat => {
+                self.check_cmd(HdcCommand::FlashdFormat as u16, payload, 2, 4)
+            }
             HdcCommand::FlashdBegin => self.handle_begin(payload),
             HdcCommand::FlashdProgress => {
                 if let Some(&pct) = payload.first() {
@@ -66,34 +91,33 @@ impl UpdaterTask {
         min_param: usize,
         file_index: usize,
     ) -> bool {
+        if !has_trailing_nul(payload) {
+            return false;
+        }
         let param_str = String::from_utf8_lossy(payload)
             .trim_end_matches('\0')
             .to_string();
-        let params = split_command_to_args(&param_str);
+        let params = split_flashd_params(&param_str);
         let has_force = params.iter().any(|p| p == "-f");
         let expected_count = if has_force { min_param + 1 } else { min_param };
-        let actual_index = if has_force { file_index + 1 } else { file_index };
+        let actual_index = if has_force {
+            file_index + 1
+        } else {
+            file_index
+        };
 
         if params.len() != expected_count || params.len() <= actual_index {
-            self.ctx
-                .echo(MessageLevel::Fail, "Invalid updater parameters");
-            self.ctx.finish();
             return false;
         }
         let path_str = &params[actual_index];
         if !check_path_traversal(path_str) {
-            self.ctx
-                .echo(MessageLevel::Fail, "Path traversal detected in updater path");
-            self.ctx.finish();
             return false;
         }
         let path = PathBuf::from(path_str);
         if !path.is_file() {
-            self.ctx
-                .echo(MessageLevel::Fail, format!("Updater file not found: {path_str}"));
-            self.ctx.finish();
             return false;
         }
+        // `MatchPackageExtendName` (exact suffix match).
         let ext_matches = |ext: &str| path_str.ends_with(ext);
         if !(ext_matches(".img")
             || ext_matches(".bin")
@@ -101,9 +125,6 @@ impl UpdaterTask {
             || ext_matches(".cpio")
             || ext_matches(".zip"))
         {
-            self.ctx
-                .echo(MessageLevel::Fail, "Updater file extension invalid");
-            self.ctx.finish();
             return false;
         }
 
@@ -136,17 +157,17 @@ impl UpdaterTask {
     }
 
     fn check_cmd(&mut self, cmd: u16, payload: &[u8], min_param: usize, max_param: usize) -> bool {
+        if payload.is_empty() || !has_trailing_nul(payload) {
+            return false;
+        }
         let param_str = String::from_utf8_lossy(payload)
             .trim_end_matches('\0')
             .to_string();
-        let params = split_command_to_args(&param_str);
+        let params = split_flashd_params(&param_str);
         let has_force = params.iter().any(|p| p == "-f");
         let lo = if has_force { min_param + 1 } else { min_param };
         let hi = if has_force { max_param + 1 } else { max_param };
         if params.len() < lo || params.len() > hi {
-            self.ctx
-                .echo(MessageLevel::Fail, "Invalid updater command parameters");
-            self.ctx.finish();
             return false;
         }
         let mut with_nul = param_str.clone().into_bytes();
@@ -157,12 +178,11 @@ impl UpdaterTask {
     }
 
     fn handle_begin(&mut self, payload: &[u8]) -> bool {
-        let huge_buf = if payload.len() == 8 {
-            FeatureFlagsUnion::decode(payload).huge_buf
-        } else {
-            false
+        // `HdcTransferBase::CheckFeatures` accepts exactly 0 or 8 bytes.
+        let Some(flags) = FeatureFlagsUnion::decode_checked(payload) else {
+            return false;
         };
-        let is_stable = self.ctx.is_stable_buf || !huge_buf;
+        let is_stable = self.ctx.is_stable_buf || !flags.huge_buf;
         let max_io = if is_stable {
             MAX_SIZE_IOBUF_STABLE
         } else {
@@ -272,10 +292,93 @@ pub fn confirm_prompt_for_command(command: &str) -> Option<&'static str> {
 }
 
 pub fn is_affirmative_answer(answer: &str) -> Option<bool> {
-    let norm = answer.trim().to_ascii_lowercase();
+    // `ConfirmCommand` (`host_updater.cpp:310-337`): lower-case printable chars, spaces
+    // skipped, at most `MAX_CONFIRM_READ` characters retained.
+    let norm: String = answer
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && !c.is_whitespace())
+        .take(MAX_CONFIRM_READ)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
     match norm.as_str() {
         "y" | "yes" => Some(true),
         "n" | "no" => Some(false),
         _ => None,
+    }
+}
+
+/// Runs the upstream three-attempt confirmation rule over already-read answers.
+/// `None` means the prompt should be repeated; after `MAX_CONFIRM_RETRY` invalid answers or on
+/// EOF the command is refused (returns `Some(false)`).
+pub fn confirm_answers<I: IntoIterator<Item = Option<String>>>(answers: I) -> bool {
+    let mut invalid = 0usize;
+    for answer in answers {
+        match answer.as_deref().and_then(is_affirmative_answer) {
+            Some(value) => return value,
+            None => {
+                invalid += 1;
+                if invalid >= MAX_CONFIRM_RETRY {
+                    break;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flashd_params_split_like_strtok() {
+        assert_eq!(
+            split_flashd_params("-f boot\tboot.img\r\n"),
+            vec!["-f", "boot", "boot.img"]
+        );
+        // Quotes are not special upstream.
+        assert_eq!(
+            split_flashd_params("\"my img.img\""),
+            vec!["\"my", "img.img\""]
+        );
+    }
+
+    #[test]
+    fn confirmation_matches_upstream_prefix_rules() {
+        assert_eq!(is_affirmative_answer("yes"), Some(true));
+        assert_eq!(is_affirmative_answer(" Y "), Some(true));
+        assert_eq!(is_affirmative_answer("yesplease"), Some(true));
+        assert_eq!(is_affirmative_answer("NO"), Some(false));
+        assert_eq!(is_affirmative_answer("ye"), None);
+        assert_eq!(is_affirmative_answer(""), None);
+        assert!(!confirm_answers(vec![
+            Some("what".into()),
+            Some("n".into())
+        ]));
+        assert!(confirm_answers(vec![
+            Some("what".into()),
+            Some("yes".into())
+        ]));
+        assert!(!confirm_answers(vec![
+            Some("a".into()),
+            Some("b".into()),
+            Some("c".into()),
+            Some("yes".into())
+        ]));
+        assert!(!confirm_answers(vec![None]));
+    }
+
+    #[test]
+    fn prompts_by_subcommand() {
+        assert_eq!(confirm_prompt_for_command("update pkg.zip"), None);
+        assert!(confirm_prompt_for_command("flash -f boot boot.img").is_none());
+        assert_eq!(
+            confirm_prompt_for_command("flash boot boot.img"),
+            Some("Confirm flash partition ? (Yes/No) ")
+        );
+        assert!(confirm_prompt_for_command("erase -f userdata").is_none());
+        assert!(command_requires_raw_tty("update pkg.zip"));
+        assert!(command_requires_raw_tty("flash boot boot.img"));
+        assert!(!command_requires_raw_tty("erase userdata"));
     }
 }

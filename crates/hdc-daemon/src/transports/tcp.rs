@@ -33,13 +33,22 @@ impl DaemonTcpListener {
 }
 
 /// Responds to UDP `"OHOS HDC"` broadcast probes on `udp_port` (usually `DEFAULT_PORT = 8710`)
-/// with `"OHOS HDC-<daemon_tcp_port>"` (`HdcDaemonTCP::RecvUDP` in `src/daemon/daemon_tcp.cpp`).
+/// with `"OHOS HDC-<daemon_tcp_port>"` (`HdcDaemonTCP::RecvUDP`/`TransmitConfig` in
+/// `src/daemon/daemon_tcp.cpp`).
+///
+/// Upstream always replies to `srcIP:8710` (`DEFAULT_PORT`), *not* to the source port, and
+/// always starts this responder whenever TCP is enabled. An `udp_port` of `0` binds an
+/// ephemeral port (host tests), while production callers use [`DEFAULT_PORT`].
 pub async fn serve_udp_discovery_responder(
     udp_port: u16,
     daemon_tcp_port: u16,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let port = if udp_port == 0 { DEFAULT_PORT } else { udp_port };
+    let port = if udp_port == 0 {
+        DEFAULT_PORT
+    } else {
+        udp_port
+    };
     let sock = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).await?;
     let reply = format!("{HANDSHAKE_MESSAGE}-{daemon_tcp_port}");
     let mut buf = [0u8; 256];
@@ -49,7 +58,9 @@ pub async fn serve_udp_discovery_responder(
             res = sock.recv_from(&mut buf) => {
                 let Ok((n, src)) = res else { break; };
                 if &buf[..n] == HANDSHAKE_MESSAGE.as_bytes() {
-                    let _ = sock.send_to(reply.as_bytes(), src).await;
+                    // daemon_tcp.cpp:55-68 -> `uv_ip4_addr(srcIP, DEFAULT_PORT)`.
+                    let dest = SocketAddr::new(src.ip(), DEFAULT_PORT);
+                    let _ = sock.send_to(reply.as_bytes(), dest).await;
                 }
             }
         }

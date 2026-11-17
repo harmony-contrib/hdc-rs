@@ -14,7 +14,8 @@ pub enum HdcError {
     #[error("command failed: {0}")]
     CommandFailed(String),
 
-    #[error("connection failed: {0}")]
+    /// Raw connection reason; the CLI owns the `[E002110] ...` presentation.
+    #[error("{0}")]
     ConnectionFailed(String),
 
     #[error("authentication failed: {0}")]
@@ -25,6 +26,11 @@ pub enum HdcError {
 
     #[error("TLS-PSK error: {0}")]
     TlsPsk(String),
+
+    /// A TLS record arrived on the plain layer while a finished TLS client is pending.
+    /// The session driver enables the record layer and retries the read.
+    #[error("TLS record pending activation")]
+    TlsRecordPending,
 
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

@@ -3,7 +3,9 @@
 //!
 //! CRITICAL COMPATIBILITY QUIRKS VS STANDARD TAR:
 //! 1. `magic` = `b"ustar "` (6 bytes), `version` = `b" \0"` (2 bytes).
-//! 2. `chksum` = sum of all 512 header bytes (with `chksum` zeroed) + `256` (`8 * 0x20`).
+//! 2. `chksum` = sum of all 512 header bytes **without zeroing `chksum` first** + `256`
+//!    (`8 * 0x20`), exactly like `header.cpp:150-165`. Fresh headers have a zero
+//!    `chksum` field, so first-call output matches the usual tar definition.
 //! 3. `Name()` concatenates `prefix + name` **directly without** an implicit `'/'`.
 //! 4. **NO trailing 1024-byte zero EOF blocks**: C++ `Decompress::DecompressToLocal` reads
 //!    512-byte headers until EOF and fails if a zero block (`typeflage == 0`) is encountered!
@@ -86,13 +88,14 @@ impl HdcTarHeader {
             self.raw[..len].copy_from_slice(bytes);
         } else {
             let split = len - (HEADER_NAME_LEN - 1);
-            if split > HEADER_NAME_LEN - 1 {
-                return false;
-            }
             let prefix = &bytes[..split];
             let name = &bytes[split..];
             self.raw[..name.len()].copy_from_slice(name);
-            self.raw[345..345 + prefix.len()].copy_from_slice(prefix);
+            // C++ `UpdataName` uses `snprintf_s(prefix, HEADER_NAME_LEN, HEADER_NAME_LEN - 1, ...)`
+            // (`header.cpp:81-92`), silently truncating a prefix longer than 99 bytes even
+            // though the prefix field itself is 155 bytes. Mirror that lossy behavior.
+            let prefix_len = prefix.len().min(HEADER_NAME_LEN - 1);
+            self.raw[345..345 + prefix_len].copy_from_slice(&prefix[..prefix_len]);
         }
         true
     }
@@ -143,7 +146,10 @@ impl HdcTarHeader {
     }
 
     pub fn update_checksum(&mut self) {
-        self.raw[148..156].fill(0);
+        // C++ `Header::UpdataCheckSum` (`header.cpp:150-165`) does NOT zero the
+        // `chksum` field before summing. Freshly built headers have zeroes there,
+        // so the first call matches standard tar; calling this twice produces a
+        // different value, exactly as the C++ implementation does on reuse.
         let sum: u64 = self.raw.iter().map(|&b| u64::from(b)).sum::<u64>() + 256;
         let octal = format!("{sum:07o}");
         let b = octal.as_bytes();
@@ -173,9 +179,7 @@ pub fn compress_dir_to_tar(src_dir: &Path, out_tar_path: &Path) -> Result<()> {
 }
 
 fn write_dir_recursive(dir: &Path, root_prefix: &str, out: &mut File) -> Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .collect();
+    let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
@@ -262,7 +266,9 @@ pub fn decompress_tar_to_dir(tar_path: &Path, dst_dir: &Path) -> Result<()> {
         let header = HdcTarHeader::from_bytes(&hdr_buf);
         let rel_name = header.name();
         if !check_path_traversal(&rel_name) {
-            return Err(ProtoError::InvalidTar("path traversal detected in tar entry"));
+            return Err(ProtoError::InvalidTar(
+                "path traversal detected in tar entry",
+            ));
         }
         let clean_rel = rel_name.trim_start_matches(['/', '\\']);
         let target_path = dst_dir.join(clean_rel);
@@ -275,7 +281,12 @@ pub fn decompress_tar_to_dir(tar_path: &Path, dst_dir: &Path) -> Result<()> {
                 if let Some(parent) = target_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
-                let mut outfile = File::create(&target_path)?;
+                // C++ `Entry::PayloadToFile` opens with `std::ios::app | std::ios::binary`
+                // (`entry.cpp:152`), so an existing destination is appended to, not replaced.
+                let mut outfile = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&target_path)?;
                 let mut remaining = header.size();
                 while remaining > 0 {
                     let to_read = remaining.min(io_buf.len() as u64) as usize;
@@ -337,11 +348,81 @@ mod tests {
         let tar_bytes = fs::read(&tar_path).unwrap();
         assert_eq!(tar_bytes.len() % HEADER_LEN, 0);
         // Verify last block is NOT an all-zero EOF block
-        assert!(!tar_bytes[tar_bytes.len() - HEADER_LEN..].iter().all(|&b| b == 0));
+        assert!(!tar_bytes[tar_bytes.len() - HEADER_LEN..]
+            .iter()
+            .all(|&b| b == 0));
 
         let dst = tmp.path().join("unpacked");
         decompress_tar_to_dir(&tar_path, &dst).unwrap();
-        assert_eq!(fs::read(dst.join("entry.hap")).unwrap(), b"hap-bytes-123456789");
-        assert_eq!(fs::read(dst.join("sub/feature.hsp")).unwrap(), vec![0x5a; 1025]);
+        assert_eq!(
+            fs::read(dst.join("entry.hap")).unwrap(),
+            b"hap-bytes-123456789"
+        );
+        assert_eq!(
+            fs::read(dst.join("sub/feature.hsp")).unwrap(),
+            vec![0x5a; 1025]
+        );
+    }
+
+    #[test]
+    fn long_names_truncate_prefix_like_cpp_snprintf() {
+        // 199 bytes: prefix (100) is silently truncated to 99; name keeps the last 99.
+        let mut h = HdcTarHeader::default();
+        let name_199 = format!("{}{}", "P".repeat(100), "N".repeat(99));
+        assert_eq!(name_199.len(), 199);
+        assert!(h.set_name(&name_199));
+        assert_eq!(h.name(), format!("{}{}", "P".repeat(99), "N".repeat(99)));
+
+        // 254 bytes is the longest accepted name (C++ rejects len >= 255).
+        let mut h = HdcTarHeader::default();
+        let name_254 = format!("{}{}", "P".repeat(155), "N".repeat(99));
+        assert_eq!(name_254.len(), 254);
+        assert!(h.set_name(&name_254));
+        assert_eq!(h.name(), format!("{}{}", "P".repeat(99), "N".repeat(99)));
+        assert_eq!(&h.raw[0..99], "N".repeat(99).as_bytes());
+        assert_eq!(&h.raw[345..444], "P".repeat(99).as_bytes());
+        assert!(h.raw[444..500].iter().all(|&b| b == 0));
+
+        // 255+ bytes is rejected, matching `HEADER_MAX_FILE_LEN`.
+        let mut h = HdcTarHeader::default();
+        assert!(!h.set_name(&"x".repeat(255)));
+    }
+
+    #[test]
+    fn checksum_does_not_zero_field_before_summing_like_cpp() {
+        let mut h = HdcTarHeader::default();
+        h.set_file_type(TypeFlag::OrdinaryFile);
+        h.set_size(7);
+        assert!(h.set_name("file.txt"));
+
+        // Fresh header has a zero chksum field, so the first call equals the
+        // classic "zero chksum" sum.
+        let expected: u64 = h.raw.iter().map(|&b| u64::from(b)).sum::<u64>() + 256;
+        h.update_checksum();
+        assert_eq!(&h.raw[148..155], format!("{expected:07o}").as_bytes());
+        let first = h.raw[148..156].to_vec();
+
+        // C++ sums the existing chksum bytes on reuse, so a second call differs.
+        h.update_checksum();
+        assert_ne!(&h.raw[148..156], &first[..]);
+    }
+
+    #[test]
+    fn extraction_appends_to_existing_file_like_cpp() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("pkg");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("payload.bin"), b"NEW").unwrap();
+
+        let tar_path = tmp.path().join("payload.tar");
+        compress_dir_to_tar(&src, &tar_path).unwrap();
+
+        let dst = tmp.path().join("out");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("payload.bin"), b"OLD").unwrap();
+
+        decompress_tar_to_dir(&tar_path, &dst).unwrap();
+        // `std::ios::app`: existing content is preserved and appended to.
+        assert_eq!(fs::read(dst.join("payload.bin")).unwrap(), b"OLDNEW");
     }
 }

@@ -60,8 +60,9 @@ impl ServerCmdLogger {
 
     fn rotate_and_compress(&self, log_path: &Path) {
         let ts = format_timestamp_compact();
-        let archive_name =
-            format!("{CMD_LOG_COMPRESS_FILE_NAME_PREFIX}{ts}.log{CMD_LOG_COMPRESS_FILE_NAME_SUFFIX}");
+        let archive_name = format!(
+            "{CMD_LOG_COMPRESS_FILE_NAME_PREFIX}{ts}.log{CMD_LOG_COMPRESS_FILE_NAME_SUFFIX}"
+        );
         let archive_path = self.dir.join(archive_name);
         if let Ok(out_file) = fs::File::create(&archive_path) {
             let gz = GzEncoder::new(out_file, Compression::default());

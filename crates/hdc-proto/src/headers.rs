@@ -2,8 +2,8 @@
 //! `PayloadHead`, `UsbHead`, `UartHead`, `ChannelHandShake`, `FeatureFlagsUnion`.
 
 use crate::constants::{
-    BANNER_FEATURE_TAG_OFFSET, HANDSHAKE_MESSAGE, HDC_BUF_MAX_BYTES, HUGE_BUF_TAG,
-    MAX_CONNECTKEY_SIZE, MAX_UART_SIZE_IOBUF, PACKET_FLAG, PAYLOAD_PROTECT_VCODE,
+    get_version_with_hash, BANNER_FEATURE_TAG_OFFSET, HANDSHAKE_MESSAGE, HDC_BUF_MAX_BYTES,
+    HUGE_BUF_TAG, MAX_CONNECTKEY_SIZE, MAX_UART_SIZE_IOBUF, PACKET_FLAG, PAYLOAD_PROTECT_VCODE,
     SERVICE_KILL_OFFSET, SERVICE_KILL_TAG, USB_PACKET_FLAG, VER_PROTOCOL, WAIT_DEVICE_TAG,
 };
 use crate::enums::{uart_option, usb_option, HdcCommand};
@@ -15,6 +15,8 @@ pub const USB_HEAD_SIZE: usize = 11;
 pub const UART_HEAD_SIZE: usize = 24;
 pub const CHANNEL_HANDSHAKE_SIZE: usize = 44;
 pub const CHANNEL_HANDSHAKE_WITH_VERSION_SIZE: usize = 108;
+/// `BUF_SIZE_TINY` (`sizeof(ChannelHandShake::version)`), including the NUL.
+pub const CHANNEL_VERSION_FIELD_LEN: usize = 64;
 
 /// 11-byte big-endian header preceding `PayloadProtect + data` on every session frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,7 +96,8 @@ impl SessionFrame {
             data_size: self.payload.len() as u32,
             ..Default::default()
         };
-        let mut out = Vec::with_capacity(PAYLOAD_HEAD_SIZE + protect_bytes.len() + self.payload.len());
+        let mut out =
+            Vec::with_capacity(PAYLOAD_HEAD_SIZE + protect_bytes.len() + self.payload.len());
         out.extend_from_slice(&head.encode());
         out.extend_from_slice(&protect_bytes);
         out.extend_from_slice(&self.payload);
@@ -294,6 +297,7 @@ pub struct ChannelHandShake {
 }
 
 impl ChannelHandShake {
+    /// Server-side handshake in the default (`HDC_VERSION_CHECK` disabled) 44-byte form.
     pub fn from_server(channel_id: u32, huge_buf: bool, service_kill_tag: bool) -> Self {
         let mut banner = [0u8; 12];
         banner[..HANDSHAKE_MESSAGE.len()].copy_from_slice(HANDSHAKE_MESSAGE.as_bytes());
@@ -312,6 +316,24 @@ impl ChannelHandShake {
         }
     }
 
+    /// Server-side handshake with the optional `HDC_VERSION_CHECK` mode.
+    ///
+    /// When `version_check` is true this mirrors `server_for_client.cpp:198-209`:
+    /// the version field carries `GetVersion() + HDC_MSG_HASH`, producing the
+    /// 108-byte form. When false it stays the 44-byte form.
+    pub fn from_server_with_version_check(
+        channel_id: u32,
+        huge_buf: bool,
+        service_kill_tag: bool,
+        version_check: bool,
+    ) -> Self {
+        let mut shake = Self::from_server(channel_id, huge_buf, service_kill_tag);
+        if version_check {
+            shake.version = Some(get_version_with_hash());
+        }
+        shake
+    }
+
     pub fn from_client(server_banner: [u8; 12], connect_key: &str, is_wait_with_key: bool) -> Self {
         let mut banner = server_banner;
         if is_wait_with_key && !connect_key.is_empty() {
@@ -326,6 +348,27 @@ impl ChannelHandShake {
             union_bytes,
             version: None,
         }
+    }
+
+    /// Checked client constructor: C++ `strcpy_s`/`memcpy_s` into the 32-byte
+    /// union fails for a connect key of 32 bytes or more, aborting the handshake
+    /// (`client.cpp:1153-1156`). The unchecked [`Self::from_client`] preserves
+    /// the historical truncating behavior.
+    pub fn from_client_checked(
+        server_banner: [u8; 12],
+        connect_key: &str,
+        is_wait_with_key: bool,
+    ) -> Result<Self> {
+        if connect_key.len() >= MAX_CONNECTKEY_SIZE {
+            return Err(ProtoError::InvalidHandshake(
+                "connect key must be shorter than 32 bytes",
+            ));
+        }
+        Ok(Self::from_client(
+            server_banner,
+            connect_key,
+            is_wait_with_key,
+        ))
     }
 
     pub fn is_valid_banner(&self) -> bool {
@@ -374,6 +417,33 @@ impl ChannelHandShake {
             out.extend_from_slice(&vbuf);
         }
         out
+    }
+
+    /// Checked encoder for the version-sensitive handshake paths.
+    ///
+    /// C++ aborts the handshake instead of truncating when `strcpy_s` fails:
+    /// the connect key must be NUL-terminated inside 32 bytes and the version
+    /// string must fit 63 characters plus NUL inside the 64-byte field
+    /// (`client.cpp:1153-1156`, `server_for_client.cpp:200-203`).
+    pub fn encode_checked(&self) -> Result<Vec<u8>> {
+        let key_len = self
+            .union_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.union_bytes.len());
+        if key_len >= MAX_CONNECTKEY_SIZE {
+            return Err(ProtoError::InvalidHandshake(
+                "connect key is not NUL-terminated within 32 bytes",
+            ));
+        }
+        if let Some(ref ver) = self.version {
+            if ver.len() >= CHANNEL_VERSION_FIELD_LEN {
+                return Err(ProtoError::InvalidHandshake(
+                    "version string must be shorter than 64 bytes",
+                ));
+            }
+        }
+        Ok(self.encode())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
@@ -436,18 +506,33 @@ impl FeatureFlagsUnion {
     }
 
     pub fn decode(bytes: &[u8]) -> Self {
-        if bytes.len() < 8 {
-            // Legacy peer sends 0 bytes: stable 60K buffer, no sandbox option support.
-            return Self {
+        // Preserve the historical lenient behavior for callers that cannot use
+        // `decode_checked`: only 0- and 8-byte payloads are well-formed; anything
+        // else falls back to the stable-buffer defaults.
+        Self::decode_checked(bytes).unwrap_or(Self {
+            huge_buf: false,
+            compress_lz4: false,
+            sandbox_support: false,
+        })
+    }
+
+    /// C++ `CheckFeatures` (`transfer.cpp:1055-1075`) accepts exactly 0 or 8
+    /// payload bytes; any other length is invalid.
+    pub fn decode_checked(bytes: &[u8]) -> Option<Self> {
+        match bytes.len() {
+            0 => Some(Self {
                 huge_buf: false,
                 compress_lz4: false,
                 sandbox_support: false,
-            };
-        }
-        Self {
-            huge_buf: (bytes[0] & 0x01) != 0,
-            compress_lz4: (bytes[0] & 0x02) != 0,
-            sandbox_support: (bytes[0] & 0x04) != 0,
+            }),
+            8 => Some(Self {
+                huge_buf: (bytes[0] & 0x01) != 0,
+                compress_lz4: (bytes[0] & 0x02) != 0,
+                // C++ `reserveBits1` is the 6-bit field starting at bit 2;
+                // `AddFeatures` sets it to 1, i.e. 0x04.
+                sandbox_support: (bytes[0] & 0x04) != 0,
+            }),
+            _ => None,
         }
     }
 }
@@ -538,6 +623,8 @@ mod tests {
     fn feature_flags_encoding() {
         let ff = FeatureFlagsUnion::default();
         assert_eq!(ff.encode(), [0x05, 0, 0, 0, 0, 0, 0, 0]);
+        // AddFeatures never sets compressLz4; bit 1 (0x02) stays clear.
+        assert_eq!(ff.encode()[0] & 0x02, 0);
         assert_eq!(FeatureFlagsUnion::decode(&[0x05, 0, 0, 0, 0, 0, 0, 0]), ff);
         assert_eq!(
             FeatureFlagsUnion::decode(&[]),
@@ -547,5 +634,89 @@ mod tests {
                 sandbox_support: false
             }
         );
+
+        // Explicit bit assignment: huge=1, lz4=2, sandbox=4.
+        let all = FeatureFlagsUnion {
+            huge_buf: true,
+            compress_lz4: true,
+            sandbox_support: true,
+        };
+        assert_eq!(all.encode()[0], 0x07);
+    }
+
+    #[test]
+    fn feature_flags_decode_only_accepts_0_or_8_bytes() {
+        let stable = FeatureFlagsUnion {
+            huge_buf: false,
+            compress_lz4: false,
+            sandbox_support: false,
+        };
+        assert_eq!(FeatureFlagsUnion::decode_checked(&[]), Some(stable));
+        assert!(
+            FeatureFlagsUnion::decode_checked(&[0x05, 0, 0, 0, 0, 0, 0, 0])
+                .unwrap()
+                .sandbox_support
+        );
+        for len in [1usize, 7, 9, 16] {
+            assert_eq!(FeatureFlagsUnion::decode_checked(&vec![0xFF; len]), None);
+        }
+        // Lenient decode falls back to stable defaults for invalid lengths.
+        assert_eq!(FeatureFlagsUnion::decode(&[0x07]), stable);
+    }
+
+    #[test]
+    fn channel_handshake_44_and_108_byte_forms() {
+        let plain = ChannelHandShake::from_server(0x0102_0304, true, false);
+        let plain_raw = plain.encode_checked().unwrap();
+        assert_eq!(plain_raw.len(), CHANNEL_HANDSHAKE_SIZE);
+        let decoded = ChannelHandShake::decode(&plain_raw).unwrap();
+        assert_eq!(decoded.version, None);
+        assert_eq!(decoded.channel_id(), 0x0102_0304);
+
+        let disabled = ChannelHandShake::from_server_with_version_check(9, true, false, false);
+        assert_eq!(
+            disabled.encode_checked().unwrap().len(),
+            CHANNEL_HANDSHAKE_SIZE
+        );
+
+        let versioned = ChannelHandShake::from_server_with_version_check(9, true, true, true);
+        let versioned_raw = versioned.encode_checked().unwrap();
+        assert_eq!(versioned_raw.len(), CHANNEL_HANDSHAKE_WITH_VERSION_SIZE);
+        let decoded = ChannelHandShake::decode(&versioned_raw).unwrap();
+        assert_eq!(
+            decoded.version.as_deref(),
+            Some(get_version_with_hash().as_str())
+        );
+        assert_eq!(decoded.channel_id(), 9);
+        assert_eq!(decoded.banner[SERVICE_KILL_OFFSET], SERVICE_KILL_TAG);
+    }
+
+    #[test]
+    fn channel_handshake_checked_boundaries() {
+        let banner = ChannelHandShake::from_server(1, true, false).banner;
+
+        // 31-byte connect keys fit; 32 bytes (no room for NUL) fail.
+        assert!(ChannelHandShake::from_client_checked(banner, &"k".repeat(31), false).is_ok());
+        assert!(ChannelHandShake::from_client_checked(banner, &"k".repeat(32), false).is_err());
+        assert!(ChannelHandShake::from_client_checked(banner, &"k".repeat(40), false).is_err());
+        // The legacy constructor still truncates to 31 bytes.
+        let legacy = ChannelHandShake::from_client(banner, &"k".repeat(40), false);
+        assert_eq!(legacy.connect_key().len(), 31);
+
+        let mut raw32 = ChannelHandShake::from_client(banner, "", false);
+        raw32.union_bytes = [b'k'; MAX_CONNECTKEY_SIZE];
+        assert!(raw32.encode_checked().is_err());
+
+        // Version: 63 chars fit (64 with NUL); 64 chars overflow the field.
+        let mut shake = ChannelHandShake::from_server(1, true, false);
+        shake.version = Some("v".repeat(63));
+        assert_eq!(
+            shake.encode_checked().unwrap().len(),
+            CHANNEL_HANDSHAKE_WITH_VERSION_SIZE
+        );
+        shake.version = Some("v".repeat(64));
+        assert!(shake.encode_checked().is_err());
+        // Unchecked encoder retains historical truncation.
+        assert_eq!(shake.encode().len(), CHANNEL_HANDSHAKE_WITH_VERSION_SIZE);
     }
 }

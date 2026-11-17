@@ -88,7 +88,8 @@ fn wait_tcp_ready(addr: &str, info_path: &Path) {
     let sock: SocketAddr = addr.parse().unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
-        if info_path.exists() && TcpStream::connect_timeout(&sock, Duration::from_millis(100)).is_ok()
+        if info_path.exists()
+            && TcpStream::connect_timeout(&sock, Duration::from_millis(100)).is_ok()
         {
             return;
         }
@@ -111,8 +112,14 @@ fn cli_help_version_bare_and_env_port_contracts() {
     assert_eq!(bare.status.code(), Some(0));
     let bare_out = String::from_utf8_lossy(&bare.stdout);
     let bare_err = String::from_utf8_lossy(&bare.stderr);
-    assert!(bare_out.starts_with("Unknown operation command..."), "{bare_out:?}");
-    assert!(bare_err.contains("OpenHarmony device connector(hdc)"), "{bare_err:?}");
+    assert!(
+        bare_out.starts_with("Unknown operation command..."),
+        "{bare_out:?}"
+    );
+    assert!(
+        bare_err.contains("OpenHarmony device connector(hdc)"),
+        "{bare_err:?}"
+    );
 
     // hdc -h -> stderr only
     let h = run_isolated(hdc_bin(), tmp.path(), &["-h"]);
@@ -137,10 +144,14 @@ fn cli_help_version_bare_and_env_port_contracts() {
     // Invalid OHOS_HDC_SERVER_PORT -> error on stderr
     for (bad, expect) in [
         ("abc", "OHOS_HDC_SERVER_PORT abc is not digit"),
-        ("99999", "OHOS_HDC_SERVER_PORT 99999 is not in (0, 65535] range"),
+        (
+            "99999",
+            "OHOS_HDC_SERVER_PORT 99999 is not in (0, 65535] range",
+        ),
     ] {
         let mut cmd = isolated_cmd(hdc_bin(), tmp.path());
-        cmd.env("OHOS_HDC_SERVER_PORT", bad).args(["list", "targets"]);
+        cmd.env("OHOS_HDC_SERVER_PORT", bad)
+            .args(["list", "targets"]);
         let out = cmd.output().unwrap();
         assert_eq!(out.status.code(), Some(0));
         assert!(
@@ -172,7 +183,11 @@ fn cli_foreground_server_conflict_kill_and_keygen() {
 
     // keygen creates priv + .pub
     let key_path = tmp.path().join("mykey");
-    let kg = run_isolated(hdc_bin(), tmp.path(), &["keygen", key_path.to_str().unwrap()]);
+    let kg = run_isolated(
+        hdc_bin(),
+        tmp.path(),
+        &["keygen", key_path.to_str().unwrap()],
+    );
     assert_eq!(kg.status.code(), Some(0));
     assert!(key_path.exists());
     assert!(tmp.path().join("mykey.pub").exists());

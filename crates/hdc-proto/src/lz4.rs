@@ -60,7 +60,10 @@ mod tests {
         let (ct, enc) = compress_chunk(&compressible);
         assert_eq!(ct, CompressType::Lz4);
         assert!(enc.len() < compressible.len());
-        assert_eq!(decompress_chunk(ct, &enc, compressible.len()).unwrap(), compressible);
+        assert_eq!(
+            decompress_chunk(ct, &enc, compressible.len()).unwrap(),
+            compressible
+        );
 
         let tiny = b"ab";
         let (ct2, enc2) = compress_chunk(tiny);

@@ -156,8 +156,8 @@ fn hkdf_expand_label(
     context: &[u8],
     len: usize,
 ) -> Result<Vec<u8>> {
-    let hk = Hkdf::<Sha256>::from_prk(secret)
-        .map_err(|e| HdcError::TlsPsk(format!("hkdf prk: {e}")))?;
+    let hk =
+        Hkdf::<Sha256>::from_prk(secret).map_err(|e| HdcError::TlsPsk(format!("hkdf prk: {e}")))?;
     let full_label_len = 6 + label.len();
     let mut info = Vec::with_capacity(2 + 1 + full_label_len + 1 + context.len());
     info.extend_from_slice(&(len as u16).to_be_bytes());
@@ -390,7 +390,11 @@ impl Tls13PskClient {
         ks.extend_from_slice(pubkey.as_bytes());
         push_ext(&mut exts, EXT_KEY_SHARE, &ks);
 
-        push_ext(&mut exts, EXT_PSK_KEY_EXCHANGE_MODES, &[2, PSK_DHE_KE, PSK_KE]);
+        push_ext(
+            &mut exts,
+            EXT_PSK_KEY_EXCHANGE_MODES,
+            &[2, PSK_DHE_KE, PSK_KE],
+        );
 
         let id_bytes = STR_PSK_IDENTITY.as_bytes();
         let identity_entry_len = 2 + id_bytes.len() + 4;
@@ -438,7 +442,9 @@ impl Tls13PskClient {
             return Ok(());
         }
         if hs_type != HS_SERVER_HELLO {
-            return Err(HdcError::TlsPsk(format!("expected ServerHello, got {hs_type}")));
+            return Err(HdcError::TlsPsk(format!(
+                "expected ServerHello, got {hs_type}"
+            )));
         }
         let sh_msg: Vec<u8> = self.hs_frag_buf.drain(..4 + len).collect();
         let sh_body = &sh_msg[4..];
@@ -452,13 +458,17 @@ impl Tls13PskClient {
             return Err(HdcError::TlsPsk("ServerHello truncated".to_string()));
         }
         if sh_body[pos..pos + 2] != CIPHER_TLS_AES_128_GCM_SHA256 {
-            return Err(HdcError::TlsPsk("server chose unsupported cipher".to_string()));
+            return Err(HdcError::TlsPsk(
+                "server chose unsupported cipher".to_string(),
+            ));
         }
         pos += 3;
         let exts_len = u16::from_be_bytes([sh_body[pos], sh_body[pos + 1]]) as usize;
         pos += 2;
         if sh_body.len() < pos + exts_len {
-            return Err(HdcError::TlsPsk("ServerHello extensions truncated".to_string()));
+            return Err(HdcError::TlsPsk(
+                "ServerHello extensions truncated".to_string(),
+            ));
         }
         let mut ext_pos = pos;
         let ext_end = pos + exts_len;
@@ -470,7 +480,9 @@ impl Tls13PskClient {
             let elen = u16::from_be_bytes([sh_body[ext_pos + 2], sh_body[ext_pos + 3]]) as usize;
             ext_pos += 4;
             if ext_pos + elen > ext_end {
-                return Err(HdcError::TlsPsk("ServerHello extension overflow".to_string()));
+                return Err(HdcError::TlsPsk(
+                    "ServerHello extension overflow".to_string(),
+                ));
             }
             let edata = &sh_body[ext_pos..ext_pos + elen];
             match etype {
@@ -491,7 +503,9 @@ impl Tls13PskClient {
             ext_pos += elen;
         }
         if !ver_ok || psk_selected != Some(0) {
-            return Err(HdcError::TlsPsk("server did not accept TLS 1.3 PSK".to_string()));
+            return Err(HdcError::TlsPsk(
+                "server did not accept TLS 1.3 PSK".to_string(),
+            ));
         }
 
         let shared_ikm = if let Some(spub) = server_pub {
@@ -742,7 +756,9 @@ impl Tls13PskServer {
             return Ok(None);
         }
         if hs_type != HS_CLIENT_HELLO {
-            return Err(HdcError::TlsPsk(format!("expected ClientHello, got {hs_type}")));
+            return Err(HdcError::TlsPsk(format!(
+                "expected ClientHello, got {hs_type}"
+            )));
         }
         let ch_msg: Vec<u8> = self.hs_frag_buf.drain(..4 + len).collect();
         let ch_body = &ch_msg[4..];
@@ -760,7 +776,9 @@ impl Tls13PskServer {
         let cs_len = u16::from_be_bytes([ch_body[pos], ch_body[pos + 1]]) as usize;
         pos += 2;
         if ch_body.len() < pos + cs_len + 1 {
-            return Err(HdcError::TlsPsk("ClientHello ciphers truncated".to_string()));
+            return Err(HdcError::TlsPsk(
+                "ClientHello ciphers truncated".to_string(),
+            ));
         }
         let has_aes_128_gcm = ch_body[pos..pos + cs_len]
             .as_chunks::<2>()
@@ -776,12 +794,16 @@ impl Tls13PskServer {
         let comp_len = ch_body[pos] as usize;
         pos += 1 + comp_len;
         if ch_body.len() < pos + 2 {
-            return Err(HdcError::TlsPsk("ClientHello extensions missing".to_string()));
+            return Err(HdcError::TlsPsk(
+                "ClientHello extensions missing".to_string(),
+            ));
         }
         let exts_len = u16::from_be_bytes([ch_body[pos], ch_body[pos + 1]]) as usize;
         pos += 2;
         if ch_body.len() < pos + exts_len {
-            return Err(HdcError::TlsPsk("ClientHello extensions truncated".to_string()));
+            return Err(HdcError::TlsPsk(
+                "ClientHello extensions truncated".to_string(),
+            ));
         }
         let ext_end = pos + exts_len;
         let mut ext_pos = pos;
@@ -798,7 +820,9 @@ impl Tls13PskServer {
             let elen = u16::from_be_bytes([ch_body[ext_pos + 2], ch_body[ext_pos + 3]]) as usize;
             ext_pos += 4;
             if ext_pos + elen > ext_end {
-                return Err(HdcError::TlsPsk("ClientHello extension overflow".to_string()));
+                return Err(HdcError::TlsPsk(
+                    "ClientHello extension overflow".to_string(),
+                ));
             }
             let edata = &ch_body[ext_pos..ext_pos + elen];
             match etype {
@@ -852,7 +876,9 @@ impl Tls13PskServer {
                         if ip + id_len + 4 > ids_end {
                             break;
                         }
-                        if &edata[ip..ip + id_len] == STR_PSK_IDENTITY.as_bytes() && psk_match_idx.is_none() {
+                        if &edata[ip..ip + id_len] == STR_PSK_IDENTITY.as_bytes()
+                            && psk_match_idx.is_none()
+                        {
                             psk_match_idx = Some(idx);
                         }
                         ip += id_len + 4;
@@ -886,12 +912,14 @@ impl Tls13PskServer {
         }
 
         if !supports_v13 {
-            return Err(HdcError::TlsPsk("client does not support TLS 1.3".to_string()));
+            return Err(HdcError::TlsPsk(
+                "client does not support TLS 1.3".to_string(),
+            ));
         }
         let selected_idx = psk_match_idx
             .ok_or_else(|| HdcError::TlsPsk("missing matching Client_identity PSK".to_string()))?;
-        let binder = psk_binder
-            .ok_or_else(|| HdcError::TlsPsk("missing PSK binder".to_string()))?;
+        let binder =
+            psk_binder.ok_or_else(|| HdcError::TlsPsk("missing PSK binder".to_string()))?;
         if binders_total_len == 0 || binders_total_len >= ch_msg.len() {
             return Err(HdcError::TlsPsk("malformed PSK binder section".to_string()));
         }
@@ -902,7 +930,9 @@ impl Tls13PskServer {
         let finished_key = hkdf_expand_label(&binder_key, b"finished", &[], 32)?;
         let expected_binder = hmac_sha256(&finished_key, &sha256(&ch_msg[..truncate_at]))?;
         if binder != expected_binder {
-            return Err(HdcError::TlsPsk("ClientHello PSK binder mismatch".to_string()));
+            return Err(HdcError::TlsPsk(
+                "ClientHello PSK binder mismatch".to_string(),
+            ));
         }
 
         // Key exchange: prefer psk_dhe_ke when client supplied X25519 share, else psk_ke

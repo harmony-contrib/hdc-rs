@@ -35,7 +35,11 @@ impl JsMsgHeader {
             return Err(ProtoError::Truncated("JsMsgHeader"));
         }
         let msg_len = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-        if !(Self::HEADER_SIZE..=Self::HEADER_SIZE + Self::MAX_PKG_SIZE).contains(&msg_len) {
+        // C++ requires `JS_PKG_MIN_SIZE (7) + sizeof(JsMsgHeader) (9)` up to
+        // `JS_PKG_MAX_SIZE (512) + sizeof(JsMsgHeader)` (`jdwp.cpp:249-250`).
+        let min_len = Self::HEADER_SIZE + Self::MIN_PKG_SIZE;
+        let max_len = Self::HEADER_SIZE + Self::MAX_PKG_SIZE;
+        if !(min_len..=max_len).contains(&msg_len) {
             return Err(ProtoError::SizeLimitExceeded);
         }
         if bytes.len() < msg_len {
@@ -52,9 +56,22 @@ impl JsMsgHeader {
     }
 }
 
-/// Formats `track-jpid` output frame: `%04x\n` + body (`0000\n` if empty).
+/// Formats a `track-jpid` output frame: `%04x\n` + body.
+///
+/// An empty body emits nothing at all, matching C++ `SendProcessList`
+/// (`jdwp.cpp:545-575`) which refuses to send an empty result. For bodies of
+/// 0x10000 bytes or more, C++ only copies `headerLen = 5` bytes of the formatted
+/// header, so the surplus hex digits (and newline) are truncated exactly as
+/// done here.
 pub fn encode_track_jpid_frame(body: &str) -> String {
-    format!("{:04x}\n{body}", body.len())
+    if body.is_empty() {
+        return String::new();
+    }
+    let head = format!("{:04x}\n", body.len());
+    let mut out = String::with_capacity(5 + body.len());
+    out.push_str(&head[..5]);
+    out.push_str(body);
+    out
 }
 
 pub const CREDENTIAL_MAX_LEN: usize = 4096;
@@ -72,7 +89,10 @@ impl CredentialMessage {
     pub const HEADER_LEN: usize = 8;
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        if !(1..=9).contains(&self.version) || self.method_type > 999 || self.body.len() > CREDENTIAL_MAX_LEN {
+        if !(1..=9).contains(&self.version)
+            || self.method_type > 999
+            || self.body.len() > CREDENTIAL_MAX_LEN
+        {
             return Err(ProtoError::MalformedTlv("invalid CredentialMessage field"));
         }
         let hdr = format!(
@@ -105,7 +125,10 @@ impl CredentialMessage {
         let body_len: usize = hdr[4..8]
             .parse()
             .map_err(|_| ProtoError::MalformedTlv("CredentialMessage len"))?;
-        if body_len == 0 || body_len > CREDENTIAL_MAX_LEN || bytes.len() < Self::HEADER_LEN + body_len {
+        if body_len == 0
+            || body_len > CREDENTIAL_MAX_LEN
+            || bytes.len() < Self::HEADER_LEN + body_len
+        {
             return Err(ProtoError::MalformedTlv("CredentialMessage body bounds"));
         }
         Ok(Self {
@@ -130,8 +153,12 @@ mod tests {
         let enc = msg.encode();
         assert_eq!(JsMsgHeader::decode(&enc).unwrap(), msg);
 
-        assert_eq!(encode_track_jpid_frame(""), "0000\n");
-        assert_eq!(encode_track_jpid_frame("123 com.app\n"), "000c\n123 com.app\n");
+        // C++ refuses to send an empty list at all.
+        assert_eq!(encode_track_jpid_frame(""), "");
+        assert_eq!(
+            encode_track_jpid_frame("123 com.app\n"),
+            "000c\n123 com.app\n"
+        );
 
         let cm = CredentialMessage {
             version: 1,
@@ -141,5 +168,45 @@ mod tests {
         let cm_enc = cm.encode().unwrap();
         assert_eq!(&cm_enc[..8], b"10020006");
         assert_eq!(CredentialMessage::decode(&cm_enc).unwrap(), cm);
+    }
+
+    #[test]
+    fn js_msg_header_package_length_bounds() {
+        let make = |pkg_len: usize| JsMsgHeader {
+            pid: 1,
+            is_debug: false,
+            pkg_name: "p".repeat(pkg_len),
+        };
+
+        // JS_PKG_MIN_SIZE is 7: 16 bytes total is the minimum accepted.
+        let min = make(JsMsgHeader::MIN_PKG_SIZE).encode();
+        assert_eq!(min.len(), 16);
+        assert!(JsMsgHeader::decode(&min).is_ok());
+
+        let too_short = make(JsMsgHeader::MIN_PKG_SIZE - 1).encode();
+        assert_eq!(too_short.len(), 15);
+        assert!(JsMsgHeader::decode(&too_short).is_err());
+
+        // JS_PKG_MAX_SIZE is 512: 521 bytes total is the maximum accepted.
+        let max = make(JsMsgHeader::MAX_PKG_SIZE).encode();
+        assert_eq!(max.len(), 521);
+        assert!(JsMsgHeader::decode(&max).is_ok());
+
+        let too_long = make(JsMsgHeader::MAX_PKG_SIZE + 1).encode();
+        assert_eq!(too_long.len(), 522);
+        assert!(JsMsgHeader::decode(&too_long).is_err());
+    }
+
+    #[test]
+    fn track_jpid_frame_truncates_like_cpp_on_overflow() {
+        let body = "x".repeat(0xFFFF);
+        let frame = encode_track_jpid_frame(&body);
+        assert_eq!(&frame[..5], "ffff\n");
+
+        // >= 0x10000: C++ `memcpy_s` copies only the first 5 header bytes.
+        let body = "x".repeat(0x10000);
+        let frame = encode_track_jpid_frame(&body);
+        assert_eq!(frame.len(), 5 + 0x10000);
+        assert_eq!(&frame[..5], "10000");
     }
 }

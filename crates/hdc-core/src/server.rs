@@ -4,10 +4,12 @@
 
 use crate::config::{hdc_tmp_dir, parse_listen_host_port, EnvConfig, RuntimeConfig};
 use crate::crypto::{load_or_generate_session_keypair, SessionKeyPair};
+use crate::instance::clear_server_instance_files;
 use crate::logging::ServerCmdLogger;
 use crate::session::{
-    spawn_host_session, ChannelPacket, DaemonMeta, HandshakeOutcome, HdcSessionHandle,
-    HostPermitChecker, SessionConfig,
+    allocate_session_id, is_key_or_auth_failure, release_session_id, spawn_host_session_with_id,
+    ChannelPacket, DaemonMeta, HandshakeOutcome, HdcSessionHandle, HostPermitChecker,
+    SessionConfig,
 };
 use crate::subserver::{parse_command_param, SubserverRegistry, SubserverStatus};
 use crate::tasks::format_echo_line;
@@ -15,6 +17,7 @@ use crate::tasks::split_command_to_args;
 use crate::tasks::transfer::resolve_relative;
 use crate::translate::string_to_format_command;
 use crate::transport::tcp::{discover_lan_daemons, TcpSessionTransport};
+#[cfg(unix)]
 use crate::transport::uart::UartLinkTransport;
 use crate::transport::usb::NusbSessionTransport;
 use crate::transport::SessionTransport;
@@ -22,25 +25,63 @@ use crate::{HdcError, Result};
 use hdc_proto::constants::*;
 use hdc_proto::enums::{ConnStatus, ConnType, HdcCommand, MessageLevel};
 use hdc_proto::headers::{
-    decode_channel_cmd_payload, encode_channel_cmd_payload, encode_channel_frame,
-    ChannelHandShake,
+    decode_channel_cmd_payload, encode_channel_cmd_payload, encode_channel_frame, ChannelHandShake,
 };
 use hdc_proto::serial_struct::{SerialStruct, TransferConfig};
-use rand::Rng;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
 struct HostReceivePermit {
     session_id: u32,
     target: String,
+}
+
+/// `ErrorStringEnglish[0x000005]` (`server_for_client.h:105-115`).
+const E000005_PREFIX: &str = "[E000005]";
+const E000005_BODY: &str = "Failed to load the authorization pub key!\r\n\
+Please check the public key directory:[~/.harmony]\r\n\
+Alternatively, delete the public key directory and re-run the command.\r\n\
+Delete command: \"rm -r ~/.harmony\"";
+
+/// Key forms accepted by `HdcServer::CreateConnect` (`server.cpp:1274-1289`).
+fn supports_connect_key(key: &str) -> bool {
+    key.contains(':')
+        || key.starts_with("COM")
+        || key.starts_with("/dev/ttyUSB")
+        || key.starts_with("/dev/cu.")
+}
+
+/// Commands handled on the server main thread regardless of the bound target
+/// (`DoCommandLocal` / `DoCommand`, `server_for_client.cpp:871-988, 1320-1355`).
+fn is_local_command(cmd_flag: u16) -> bool {
+    matches!(
+        HdcCommand::try_from_u16(cmd_flag),
+        Some(
+            HdcCommand::KernelTargetDiscover
+                | HdcCommand::KernelTargetList
+                | HdcCommand::KernelTargetAny
+                | HdcCommand::KernelTargetConnect
+                | HdcCommand::KernelTargetDisconnect
+                | HdcCommand::KernelTargetReconnect
+                | HdcCommand::CheckServer
+                | HdcCommand::CheckDevice
+                | HdcCommand::WaitFor
+                | HdcCommand::ForwardList
+                | HdcCommand::ForwardRemove
+                | HdcCommand::KernelEnableKeepalive
+                | HdcCommand::SpawnSub
+                | HdcCommand::ServiceStart
+                | HdcCommand::ServerKill
+        )
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +102,7 @@ struct DaemonEntry {
 
 struct ServerPermitChecker {
     permits: Arc<Mutex<HashMap<u32, HostReceivePermit>>>,
+    channel_targets: Arc<Mutex<HashMap<u32, u32>>>,
 }
 
 impl HostPermitChecker for ServerPermitChecker {
@@ -76,7 +118,17 @@ impl HostPermitChecker for ServerPermitChecker {
         {
             return false;
         }
+        // `MatchHostPermit` requires both the stored permit target and the channel's
+        // bound target session to match (`server_for_client.cpp:1054-1064`).
+        let channel_matches = self
+            .channel_targets
+            .lock()
+            .map(|m| m.get(&channel_id) == Some(&session_id))
+            .unwrap_or(false);
         if command == HdcCommand::FileCheck as u16 {
+            if !channel_matches {
+                return false;
+            }
             let Ok(permits) = self.permits.lock() else {
                 return false;
             };
@@ -104,6 +156,9 @@ impl HostPermitChecker for ServerPermitChecker {
                 return false;
             };
             let endpoint = String::from_utf8_lossy(&raw[..nul]);
+            if !channel_matches {
+                return false;
+            }
             let Ok(permits) = self.permits.lock() else {
                 return false;
             };
@@ -126,16 +181,28 @@ pub struct HdcServer {
     daemons: Arc<RwLock<BTreeMap<String, DaemonEntry>>>,
     forwards: Arc<RwLock<BTreeMap<String, ForwardRule>>>,
     permits: Arc<Mutex<HashMap<u32, HostReceivePermit>>>,
+    channel_targets: Arc<Mutex<HashMap<u32, u32>>>,
     subservers: Arc<SubserverRegistry>,
     next_channel_id: AtomicU32,
     usb_rescan_blocked: Mutex<Vec<String>>,
-    last_error: Mutex<Option<String>>,
+    last_error: Arc<Mutex<Option<String>>>,
+    version_check: AtomicBool,
+    usb_autoscan: AtomicBool,
+    cleaned: AtomicBool,
     shutdown_tx: watch::Sender<bool>,
 }
 
 impl HdcServer {
     /// Binds a TCP server listener matching `listen_str` (e.g. `"::ffff:127.0.0.1:8710"` or `"127.0.0.1:0"`).
-    pub async fn bind(listen_str: &str, runtime: RuntimeConfig, env: EnvConfig) -> Result<Arc<Self>> {
+    pub async fn bind(
+        listen_str: &str,
+        runtime: RuntimeConfig,
+        env: EnvConfig,
+    ) -> Result<Arc<Self>> {
+        if runtime.is_subserver {
+            // `-N` guard (`subserver_manager.cpp:137-147`).
+            crate::subserver::check_parent_process();
+        }
         let (host, port) = parse_listen_host_port(listen_str).ok_or_else(|| {
             HdcError::InvalidArgument(format!("invalid server listen address: {listen_str}"))
         })?;
@@ -155,12 +222,30 @@ impl HdcServer {
             daemons: Arc::new(RwLock::new(BTreeMap::new())),
             forwards: Arc::new(RwLock::new(BTreeMap::new())),
             permits: Arc::new(Mutex::new(HashMap::new())),
+            channel_targets: Arc::new(Mutex::new(HashMap::new())),
             subservers: Arc::new(SubserverRegistry::new()),
             next_channel_id: AtomicU32::new(1),
             usb_rescan_blocked: Mutex::new(Vec::new()),
-            last_error: Mutex::new(None),
+            last_error: Arc::new(Mutex::new(None)),
+            version_check: AtomicBool::new(false),
+            usb_autoscan: AtomicBool::new(true),
+            cleaned: AtomicBool::new(false),
             shutdown_tx,
         }))
+    }
+
+    /// Enables the `HDC_VERSION_CHECK` 108-byte channel handshake form (default off).
+    pub fn set_version_check(&self, enabled: bool) {
+        self.version_check.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn version_check(&self) -> bool {
+        self.version_check.load(Ordering::Relaxed)
+    }
+
+    /// Enables/disables the periodic USB hotplug scan (tests isolate real hardware out).
+    pub fn set_usb_autoscan(&self, enabled: bool) {
+        self.usb_autoscan.store(enabled, Ordering::Relaxed);
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -171,6 +256,9 @@ impl HdcServer {
         format!("{}:{}", self.bound_addr.ip(), self.bound_addr.port())
     }
 
+    /// Stops sessions/supervisors and removes instance resources (`.HDCServer.info`,
+    /// `.HDCServer.pid`, subserver PID line) so `kill` and Ctrl-C follow the same path
+    /// (`TryStopInstance`/`ClearInstanceResource`, `server.cpp:45-89`).
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         let sessions: Vec<_> = self
@@ -183,6 +271,15 @@ impl HdcServer {
         for s in sessions {
             s.shutdown();
         }
+        if self.cleaned.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let tmp_dir = hdc_tmp_dir();
+        // Subservers do not own `.HDCServer.*`; only the main server removes them.
+        if !self.runtime.is_subserver {
+            clear_server_instance_files(&tmp_dir);
+        }
+        crate::subserver::unregister_subserver_pid(&tmp_dir);
     }
 
     /// Runs the server accept loop until [`HdcServer::shutdown`] is invoked.
@@ -194,12 +291,32 @@ impl HdcServer {
             .take()
             .ok_or_else(|| HdcError::CommandFailed("server already serving".to_string()))?;
         let mut shut_rx = self.shutdown_tx.subscribe();
+
+        // USB hotplug/rescan supervisor (`host_usb.cpp:346-521`).
+        let mut sup_rx = self.shutdown_tx.subscribe();
+        let sup_srv = Arc::clone(self);
+        let supervisor = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = sup_rx.changed() => break,
+                    _ = ticker.tick() => {
+                        if sup_srv.usb_autoscan.load(Ordering::Relaxed) {
+                            let _ = sup_srv.scan_and_attach_usb_targets().await;
+                        }
+                    }
+                }
+            }
+        });
+
         loop {
             tokio::select! {
                 _ = shut_rx.changed() => break,
                 res = listener.accept() => {
                     match res {
                         Ok((stream, _peer)) => {
+                            let _ = stream.set_nodelay(true);
                             let srv = Arc::clone(self);
                             tokio::spawn(async move {
                                 let _ = srv.handle_client_stream(stream).await;
@@ -213,6 +330,7 @@ impl HdcServer {
                 }
             }
         }
+        supervisor.abort();
         Ok(())
     }
 
@@ -224,6 +342,18 @@ impl HdcServer {
         usb_mount_point: Option<String>,
         transport: Box<dyn SessionTransport>,
     ) -> HdcSessionHandle {
+        let session_id = allocate_session_id();
+        self.attach_transport_with_id(connect_key, usb_mount_point, transport, session_id, false)
+    }
+
+    fn attach_transport_with_id(
+        self: &Arc<Self>,
+        connect_key: String,
+        usb_mount_point: Option<String>,
+        transport: Box<dyn SessionTransport>,
+        session_id: u32,
+        is_check: bool,
+    ) -> HdcSessionHandle {
         let conn_type = transport.conn_type();
         let daemons_cb = Arc::clone(&self.daemons);
         let forwards_cb = Arc::clone(&self.forwards);
@@ -231,11 +361,7 @@ impl HdcServer {
         let on_disconnect = Arc::new(move |sid: u32, key: String| {
             if let Ok(mut map) = daemons_cb.write() {
                 if let Some(entry) = map.get_mut(&key) {
-                    if entry
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.session_id == sid)
-                    {
+                    if entry.session.as_ref().is_some_and(|s| s.session_id == sid) {
                         entry.meta.conn_status = ConnStatus::Offline;
                         entry.session = None;
                     }
@@ -249,17 +375,30 @@ impl HdcServer {
             }
         });
 
+        let last_error_sink = Arc::clone(&self.last_error);
+        let handshake_error_sink = Arc::new(move |reason: String| {
+            if is_key_or_auth_failure(&reason) {
+                if let Ok(mut slot) = last_error_sink.lock() {
+                    *slot = Some(format!("{E000005_PREFIX}{E000005_BODY}"));
+                }
+            }
+        });
+
         let session_cfg = SessionConfig {
             env: self.env.clone(),
             runtime: self.runtime.clone(),
             keypair: Some(self.keypair.clone()),
             permit_checker: Some(Arc::new(ServerPermitChecker {
                 permits: Arc::clone(&self.permits),
+                channel_targets: Arc::clone(&self.channel_targets),
             })),
             on_disconnect: Some(on_disconnect),
+            is_check,
+            handshake_error_sink: Some(handshake_error_sink),
         };
 
-        let handle = spawn_host_session(connect_key.clone(), transport, session_cfg);
+        let handle =
+            spawn_host_session_with_id(connect_key.clone(), transport, session_cfg, session_id);
         let mut meta = DaemonMeta::new(handle.session_id, connect_key.clone(), conn_type);
         if let Some(mp) = usb_mount_point {
             meta.usb_mount_point = mp;
@@ -276,8 +415,23 @@ impl HdcServer {
 
     /// Initiates a TCP connection to `<ip>:<port>` and runs daemon handshake.
     pub async fn connect_tcp_target(self: &Arc<Self>, key: &str) -> Result<HdcSessionHandle> {
+        self.connect_tcp_target_mode(key, false).await
+    }
+
+    async fn connect_tcp_target_mode(
+        self: &Arc<Self>,
+        key: &str,
+        is_check: bool,
+    ) -> Result<HdcSessionHandle> {
         let transport = TcpSessionTransport::connect(key).await?;
-        Ok(self.attach_transport(key.to_string(), None, Box::new(transport)))
+        let session_id = allocate_session_id();
+        Ok(self.attach_transport_with_id(
+            key.to_string(),
+            None,
+            Box::new(transport),
+            session_id,
+            is_check,
+        ))
     }
 
     /// Scans USB interfaces via `nusb` (excluding reconnecting/explicitly skipped mount points).
@@ -305,12 +459,19 @@ impl HdcServer {
             if already {
                 continue;
             }
-            let session_id: u32 = rand::thread_rng().gen_range(1..u32::MAX);
-            if let Ok(tp) =
-                NusbSessionTransport::open_and_reset(&dev_info, &summary, session_id).await
-            {
-                self.attach_transport(key, Some(summary.usb_mount_point), Box::new(tp));
-                attached += 1;
+            let session_id = allocate_session_id();
+            match NusbSessionTransport::open_and_reset(&dev_info, &summary, session_id).await {
+                Ok(tp) => {
+                    self.attach_transport_with_id(
+                        key,
+                        Some(summary.usb_mount_point),
+                        Box::new(tp),
+                        session_id,
+                        false,
+                    );
+                    attached += 1;
+                }
+                Err(_) => release_session_id(session_id),
             }
         }
         attached
@@ -348,12 +509,20 @@ impl HdcServer {
         }
     }
 
-    async fn handle_client_stream(self: &Arc<Self>, mut stream: TcpStream) -> Result<()> {
-        let _ = stream.set_nodelay(true);
+    async fn handle_client_stream<S>(self: &Arc<Self>, mut stream: S) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         let channel_id = self.alloc_channel_id();
 
-        let srv_hs =
-            ChannelHandShake::from_server(channel_id, true, cfg!(target_os = "linux")).encode();
+        let service_kill = cfg!(feature = "ohos");
+        let srv_hs = ChannelHandShake::from_server_with_version_check(
+            channel_id,
+            true,
+            service_kill,
+            self.version_check(),
+        )
+        .encode_checked()?;
         stream.write_all(&encode_channel_frame(&srv_hs)).await?;
         stream.flush().await?;
 
@@ -364,315 +533,382 @@ impl HdcServer {
         if !cli_hs.is_valid_banner() {
             return Ok(());
         }
-        let is_wait_tag = cli_hs.is_wait_tag();
         let initial_key = cli_hs.connect_key();
+        // `hChannel->keepAlive`: set by `CMD_KERNEL_ENABLE_KEEPALIVE`, keeps the channel
+        // open across subsequent commands and parse failures (`channel.cpp:196-203`).
+        let mut keep_alive = false;
 
-        let Some(first_cmd_bytes) = read_channel_frame(&mut stream).await? else {
-            return Ok(());
-        };
-        let cmd_str = String::from_utf8_lossy(&first_cmd_bytes)
-            .trim_end_matches('\0')
-            .to_string();
-        let (mut fmt_cmd, immediate_err) = string_to_format_command(&first_cmd_bytes);
-        if fmt_cmd.b_jump_do {
-            if !immediate_err.is_empty() {
-                let is_ok = cmd_str.starts_with(CMDSTR_SOFTWARE_HELP)
-                    || cmd_str == CMDSTR_SOFTWARE_VERSION
-                    || cmd_str == "flash";
-                if is_ok && immediate_err.ends_with('\n') {
-                    let _ = stream
-                        .write_all(&encode_channel_frame(immediate_err.as_bytes()))
-                        .await;
-                } else {
-                    let level = if is_ok {
-                        MessageLevel::Ok
+        loop {
+            let Some(cmd_bytes) = read_channel_frame(&mut stream).await? else {
+                return Ok(());
+            };
+            let cmd_str = String::from_utf8_lossy(&cmd_bytes)
+                .trim_end_matches('\0')
+                .to_string();
+            let (mut fmt_cmd, immediate_err) = string_to_format_command(&cmd_bytes);
+            if fmt_cmd.b_jump_do {
+                if !immediate_err.is_empty() {
+                    let is_ok = cmd_str.starts_with(CMDSTR_SOFTWARE_HELP)
+                        || cmd_str == CMDSTR_SOFTWARE_VERSION
+                        || cmd_str == "flash";
+                    // `String2FormatCommand` terminates every error with `\n`. Upstream
+                    // `EchoClient` only appends `\r\n` when the message does NOT already
+                    // end in `\n` (`server_for_client.cpp:421-442`), so these single-line
+                    // diagnostics must not gain a carriage return.
+                    let msg = if is_ok {
+                        immediate_err.clone()
                     } else {
-                        MessageLevel::Fail
+                        format!("{MESSAGE_FAIL}{immediate_err}")
                     };
-                    let msg = format_echo_line(level, immediate_err.trim_end());
-                    let _ = stream.write_all(&encode_channel_frame(msg.as_bytes())).await;
+                    let _ = stream
+                        .write_all(&encode_channel_frame(msg.as_bytes()))
+                        .await;
+                    let _ = stream.flush().await;
                 }
-                let _ = stream.flush().await;
+                if !keep_alive {
+                    return Ok(());
+                }
+                continue;
             }
-            return Ok(());
-        }
 
-        // Check if this command operates locally on server without needing an active session
-        let is_local_only = initial_key.is_empty()
-            || fmt_cmd.cmd_flag == HdcCommand::ForwardRemove as u16
-            || fmt_cmd.cmd_flag == HdcCommand::SpawnSub as u16
-            || fmt_cmd.cmd_flag == HdcCommand::ServiceStart as u16
-            || fmt_cmd.cmd_flag == HdcCommand::ServerKill as u16
-            || (fmt_cmd.cmd_flag == HdcCommand::WaitFor as u16 && is_wait_tag);
+            // Mirror `CheckAutoFillTarget` (`server_for_client.cpp:1496-1523`): a channel is
+            // unbound when the key is empty, or when it is `any` and there is not exactly one
+            // connected/handshake-complete daemon. An unresolved explicit key stays bound and
+            // falls through to `find_alive_session` for the Not-match diagnostic.
+            let is_unbound = initial_key.is_empty()
+                || (initial_key == CMDSTR_CONNECT_ANY && !self.has_exactly_one_alive_session());
+            // Commands handled by the server's main thread never need a bound target,
+            // even when the client supplied `-t` (`server_for_client.cpp:1320-1355`).
+            let is_local_only = is_unbound || is_local_command(fmt_cmd.cmd_flag);
 
-        if is_local_only {
-            self.cmd_logger.record(0, &cmd_str);
-            self.execute_local_command(channel_id, &initial_key, &fmt_cmd, &mut stream)
-                .await?;
-            return Ok(());
-        }
+            if is_local_only {
+                self.cmd_logger.record(0, &cmd_str);
+                self.execute_local_command(channel_id, &initial_key, &fmt_cmd, &mut stream)
+                    .await?;
+                if fmt_cmd.cmd_flag == HdcCommand::ServerKill as u16 {
+                    return Ok(());
+                }
+                if fmt_cmd.cmd_flag == HdcCommand::KernelEnableKeepalive as u16 {
+                    keep_alive = true;
+                }
+                if !keep_alive {
+                    return Ok(());
+                }
+                continue;
+            }
 
-        // Resolve "any" or explicit connect_key to an alive connected session
-        let session = match self.find_alive_session(&initial_key) {
-            Ok(s) => s,
-            Err(err_msg) => {
-                let line = format_echo_line(MessageLevel::Fail, &err_msg);
-                let _ = stream.write_all(&encode_channel_frame(line.as_bytes())).await;
+            // Resolve "any" or explicit connect_key to an alive connected session
+            let session = match self.find_alive_session(&initial_key) {
+                Ok(s) => s,
+                Err(err_msg) => {
+                    let line = format_echo_line(MessageLevel::Fail, &err_msg);
+                    let _ = stream
+                        .write_all(&encode_channel_frame(line.as_bytes()))
+                        .await;
+                    return Ok(());
+                }
+            };
+
+            // Per-command emergency message enforcement (`server_for_client.cpp:1605-1611`).
+            let emgmsg = session.meta().emgmsg;
+            if !emgmsg.is_empty() {
+                let line = format_echo_line(MessageLevel::Fail, &emgmsg);
+                let _ = stream
+                    .write_all(&encode_channel_frame(line.as_bytes()))
+                    .await;
+                let _ = stream.flush().await;
                 return Ok(());
             }
-        };
 
-        self.cmd_logger.record(session.session_id, &cmd_str);
+            self.cmd_logger.record(session.session_id, &cmd_str);
 
-        if !self.command_matches_daemon_feature(fmt_cmd.cmd_flag, &session) {
-            let line = format_echo_line(MessageLevel::Fail, "[E002105] Unsupport command");
-            let _ = stream.write_all(&encode_channel_frame(line.as_bytes())).await;
-            return Ok(());
-        }
-
-        let is_remote_file_or_app = (fmt_cmd.cmd_flag == HdcCommand::FileInit as u16
-            || fmt_cmd.cmd_flag == HdcCommand::AppInit as u16)
-            && strip_remote_token(&mut fmt_cmd.parameters);
-
-        if fmt_cmd.cmd_flag == HdcCommand::FileInit as u16
-            || fmt_cmd.cmd_flag == HdcCommand::ForwardInit as u16
-        {
-            self.register_host_permit(channel_id, session.session_id, fmt_cmd.cmd_flag, &fmt_cmd.parameters);
-        }
-
-        let is_passthrough = is_remote_file_or_app;
-        let is_stable = false;
-        let mut sess_rx = session.register_channel(
-            channel_id,
-            is_passthrough,
-            is_stable,
-            self.runtime.forward_listen_ip.clone(),
-        )?;
-
-        // Decide whether command executes on Daemon, locally as Server host task, or in Remote Client
-        let interactive_shell = fmt_cmd.cmd_flag == HdcCommand::ShellInit as u16;
-        let mut detached_forward = false;
-
-        match HdcCommand::try_from_u16(fmt_cmd.cmd_flag) {
-            Some(
-                HdcCommand::ShellInit
-                | HdcCommand::ShellData
-                | HdcCommand::UnityExecute
-                | HdcCommand::UnityExecuteEx
-                | HdcCommand::UnityRemount
-                | HdcCommand::UnityReboot
-                | HdcCommand::UnityRunmode
-                | HdcCommand::UnityHilog
-                | HdcCommand::UnityRootrun
-                | HdcCommand::JdwpList
-                | HdcCommand::JdwpTrack,
-            ) => {
-                let mut payload = fmt_cmd.parameters.clone();
-                if matches!(
-                    HdcCommand::try_from_u16(fmt_cmd.cmd_flag),
-                    Some(
-                        HdcCommand::UnityExecute
-                            | HdcCommand::UnityReboot
-                            | HdcCommand::UnityRunmode
-                    )
-                ) && !payload.ends_with(&[0])
-                {
-                    payload.push(0);
-                }
-                let _ = session.send_frame(channel_id, fmt_cmd.cmd_flag, payload);
+            if !self.command_matches_daemon_feature(fmt_cmd.cmd_flag, &session) {
+                let line = format_echo_line(MessageLevel::Fail, "[E002105] Unsupport command");
+                let _ = stream
+                    .write_all(&encode_channel_frame(line.as_bytes()))
+                    .await;
+                return Ok(());
             }
-            Some(HdcCommand::FileInit | HdcCommand::AppInit) => {
-                let params_str = String::from_utf8_lossy(&fmt_cmd.parameters).into_owned();
-                let prefix = if fmt_cmd.cmd_flag == HdcCommand::FileInit as u16 {
-                    "send "
-                } else {
-                    "install "
-                };
-                if let Some(rest) = params_str.strip_prefix(prefix) {
-                    if is_remote_file_or_app {
-                        let pkt =
-                            encode_channel_cmd_payload(fmt_cmd.cmd_flag, rest.as_bytes());
-                        let _ = stream.write_all(&encode_channel_frame(&pkt)).await;
-                        let _ = stream.flush().await;
+
+            let is_remote_file_or_app = (fmt_cmd.cmd_flag == HdcCommand::FileInit as u16
+                || fmt_cmd.cmd_flag == HdcCommand::AppInit as u16)
+                && strip_remote_token(&mut fmt_cmd.parameters);
+
+            if fmt_cmd.cmd_flag == HdcCommand::FileInit as u16
+                || fmt_cmd.cmd_flag == HdcCommand::ForwardInit as u16
+            {
+                self.register_host_permit(
+                    channel_id,
+                    session.session_id,
+                    fmt_cmd.cmd_flag,
+                    &fmt_cmd.parameters,
+                );
+            }
+
+            let is_passthrough = is_remote_file_or_app;
+            let is_stable = false;
+            self.channel_targets
+                .lock()
+                .unwrap()
+                .insert(channel_id, session.session_id);
+            let mut sess_rx = match session.register_channel(
+                channel_id,
+                is_passthrough,
+                is_stable,
+                self.runtime.forward_listen_ip.clone(),
+            ) {
+                Ok(rx) => rx,
+                Err(e) => {
+                    self.channel_targets.lock().unwrap().remove(&channel_id);
+                    return Err(e);
+                }
+            };
+
+            // Decide whether command executes on Daemon, locally as Server host task, or in Remote Client
+            let interactive_shell = fmt_cmd.cmd_flag == HdcCommand::ShellInit as u16;
+            let mut detached_forward = false;
+
+            match HdcCommand::try_from_u16(fmt_cmd.cmd_flag) {
+                Some(
+                    HdcCommand::ShellInit
+                    | HdcCommand::ShellData
+                    | HdcCommand::UnityExecute
+                    | HdcCommand::UnityExecuteEx
+                    | HdcCommand::UnityRemount
+                    | HdcCommand::UnityReboot
+                    | HdcCommand::UnityRunmode
+                    | HdcCommand::UnityHilog
+                    | HdcCommand::UnityRootrun
+                    | HdcCommand::JdwpList
+                    | HdcCommand::JdwpTrack,
+                ) => {
+                    let mut payload = fmt_cmd.parameters.clone();
+                    if matches!(
+                        HdcCommand::try_from_u16(fmt_cmd.cmd_flag),
+                        Some(
+                            HdcCommand::UnityExecute
+                                | HdcCommand::UnityReboot
+                                | HdcCommand::UnityRunmode
+                        )
+                    ) && !payload.ends_with(&[0])
+                    {
+                        payload.push(0);
+                    }
+                    let _ = session.send_frame(channel_id, fmt_cmd.cmd_flag, payload);
+                }
+                Some(HdcCommand::FileInit | HdcCommand::AppInit) => {
+                    let params_str = String::from_utf8_lossy(&fmt_cmd.parameters).into_owned();
+                    let prefix = if fmt_cmd.cmd_flag == HdcCommand::FileInit as u16 {
+                        "send "
                     } else {
+                        "install "
+                    };
+                    if let Some(rest) = params_str.strip_prefix(prefix) {
+                        if is_remote_file_or_app {
+                            let pkt = encode_channel_cmd_payload(fmt_cmd.cmd_flag, rest.as_bytes());
+                            let _ = stream.write_all(&encode_channel_frame(&pkt)).await;
+                            let _ = stream.flush().await;
+                        } else {
+                            let _ = session.start_host_task(
+                                channel_id,
+                                fmt_cmd.cmd_flag,
+                                rest.as_bytes().to_vec(),
+                                is_stable,
+                                self.runtime.forward_listen_ip.clone(),
+                            );
+                        }
+                    } else {
+                        let rest = if fmt_cmd.cmd_flag == HdcCommand::FileInit as u16
+                            && params_str.starts_with("recv ")
+                        {
+                            &params_str[5..]
+                        } else {
+                            params_str.as_str()
+                        };
+                        let mut p = rest.as_bytes().to_vec();
+                        p.push(0);
+                        let _ = session.send_frame(channel_id, fmt_cmd.cmd_flag, p);
+                    }
+                }
+                Some(HdcCommand::ForwardInit) => {
+                    let params_str = String::from_utf8_lossy(&fmt_cmd.parameters).into_owned();
+                    if let Some(rest) = params_str.strip_prefix("fport ") {
                         let _ = session.start_host_task(
                             channel_id,
-                            fmt_cmd.cmd_flag,
+                            HdcCommand::ForwardInit as u16,
                             rest.as_bytes().to_vec(),
                             is_stable,
                             self.runtime.forward_listen_ip.clone(),
                         );
-                    }
-                } else {
-                    let rest = if fmt_cmd.cmd_flag == HdcCommand::FileInit as u16
-                        && params_str.starts_with("recv ")
-                    {
-                        &params_str[5..]
-                    } else {
-                        params_str.as_str()
-                    };
-                    let mut p = rest.as_bytes().to_vec();
-                    p.push(0);
-                    let _ = session.send_frame(channel_id, fmt_cmd.cmd_flag, p);
-                }
-            }
-            Some(HdcCommand::ForwardInit) => {
-                let params_str = String::from_utf8_lossy(&fmt_cmd.parameters).into_owned();
-                if let Some(rest) = params_str.strip_prefix("fport ") {
-                    let _ = session.start_host_task(
-                        channel_id,
-                        HdcCommand::ForwardInit as u16,
-                        rest.as_bytes().to_vec(),
-                        is_stable,
-                        self.runtime.forward_listen_ip.clone(),
-                    );
-                } else if let Some(rest) = params_str.strip_prefix("rport ") {
-                    let mut p = rest.as_bytes().to_vec();
-                    p.push(0);
-                    let _ = session.send_frame(channel_id, HdcCommand::ForwardInit as u16, p);
-                }
-            }
-            Some(
-                HdcCommand::AppUninstall
-                | HdcCommand::AppSideload
-                | HdcCommand::UnityBugreportInit
-                | HdcCommand::FlashdUpdateInit
-                | HdcCommand::FlashdFlashInit
-                | HdcCommand::FlashdErase
-                | HdcCommand::FlashdFormat,
-            ) => {
-                let strip_len = match HdcCommand::try_from_u16(fmt_cmd.cmd_flag) {
-                    Some(HdcCommand::AppUninstall) => 10,
-                    Some(HdcCommand::AppSideload) => 9,
-                    Some(HdcCommand::UnityBugreportInit) => 10,
-                    Some(HdcCommand::FlashdUpdateInit) => 7,
-                    Some(HdcCommand::FlashdFlashInit) => 6,
-                    _ => 0,
-                };
-                if fmt_cmd.cmd_flag == HdcCommand::UnityBugreportInit as u16 {
-                    let _ = session.send_frame(
-                        channel_id,
-                        HdcCommand::UnityBugreportInit as u16,
-                        Vec::new(),
-                    );
-                } else {
-                    let slice = fmt_cmd
-                        .parameters
-                        .get(strip_len..)
-                        .unwrap_or(&fmt_cmd.parameters);
-                    let mut p = slice.to_vec();
-                    if matches!(
-                        HdcCommand::try_from_u16(fmt_cmd.cmd_flag),
-                        Some(
-                            HdcCommand::FlashdUpdateInit
-                                | HdcCommand::FlashdFlashInit
-                                | HdcCommand::FlashdErase
-                                | HdcCommand::FlashdFormat
-                        )
-                    ) && !p.ends_with(&[0])
-                    {
+                    } else if let Some(rest) = params_str.strip_prefix("rport ") {
+                        let mut p = rest.as_bytes().to_vec();
                         p.push(0);
+                        let _ = session.send_frame(channel_id, HdcCommand::ForwardInit as u16, p);
                     }
-                    let _ = session.start_host_task(
-                        channel_id,
-                        fmt_cmd.cmd_flag,
-                        p,
-                        is_stable,
-                        self.runtime.forward_listen_ip.clone(),
+                }
+                Some(
+                    HdcCommand::AppUninstall
+                    | HdcCommand::AppSideload
+                    | HdcCommand::UnityBugreportInit
+                    | HdcCommand::FlashdUpdateInit
+                    | HdcCommand::FlashdFlashInit
+                    | HdcCommand::FlashdErase
+                    | HdcCommand::FlashdFormat,
+                ) => {
+                    let strip_len = match HdcCommand::try_from_u16(fmt_cmd.cmd_flag) {
+                        Some(HdcCommand::AppUninstall) => 10,
+                        Some(HdcCommand::AppSideload) => 9,
+                        Some(HdcCommand::UnityBugreportInit) => 10,
+                        Some(HdcCommand::FlashdUpdateInit) => 7,
+                        Some(HdcCommand::FlashdFlashInit) => 6,
+                        _ => 0,
+                    };
+                    if fmt_cmd.cmd_flag == HdcCommand::UnityBugreportInit as u16 {
+                        // `bugreport [FILE]`: pass the optional local path to the host task
+                        // (`host_unity.cpp:67-165`); the task forwards an empty init frame.
+                        let params = String::from_utf8_lossy(&fmt_cmd.parameters).into_owned();
+                        let file = params
+                            .strip_prefix(CMDSTR_BUGREPORT)
+                            .map(str::trim_start)
+                            .unwrap_or("");
+                        let _ = session.start_host_task(
+                            channel_id,
+                            HdcCommand::UnityBugreportInit as u16,
+                            file.as_bytes().to_vec(),
+                            is_stable,
+                            self.runtime.forward_listen_ip.clone(),
+                        );
+                    } else {
+                        let slice = fmt_cmd
+                            .parameters
+                            .get(strip_len..)
+                            .unwrap_or(&fmt_cmd.parameters);
+                        let mut p = slice.to_vec();
+                        if matches!(
+                            HdcCommand::try_from_u16(fmt_cmd.cmd_flag),
+                            Some(
+                                HdcCommand::FlashdUpdateInit
+                                    | HdcCommand::FlashdFlashInit
+                                    | HdcCommand::FlashdErase
+                                    | HdcCommand::FlashdFormat
+                            )
+                        ) && !p.ends_with(&[0])
+                        {
+                            p.push(0);
+                        }
+                        let _ = session.start_host_task(
+                            channel_id,
+                            fmt_cmd.cmd_flag,
+                            p,
+                            is_stable,
+                            self.runtime.forward_listen_ip.clone(),
+                        );
+                    }
+                }
+                _ => {
+                    let line = format_echo_line(
+                        MessageLevel::Fail,
+                        "[E002106] Failed to communicate with daemon",
                     );
+                    let _ = stream
+                        .write_all(&encode_channel_frame(line.as_bytes()))
+                        .await;
+                    session.unregister_channel(channel_id, false);
+                    self.channel_targets.lock().unwrap().remove(&channel_id);
+                    return Ok(());
                 }
             }
-            _ => {
-                let line =
-                    format_echo_line(MessageLevel::Fail, "[E002106] Failed to communicate with daemon");
-                let _ = stream.write_all(&encode_channel_frame(line.as_bytes())).await;
-                session.unregister_channel(channel_id, false);
-                return Ok(());
-            }
-        }
 
-        // Bidirectional proxy loop between TCP client channel and HdcSession
-        loop {
-            tokio::select! {
-                cli_res = read_channel_frame(&mut stream) => {
-                    match cli_res {
-                        Ok(Some(bytes)) => {
-                            if interactive_shell {
-                                if session.send_frame(channel_id, HdcCommand::ShellData as u16, bytes).is_err() {
-                                    break;
-                                }
-                            } else if is_passthrough {
-                                if let Ok((sub_cmd, sub_payload)) = decode_channel_cmd_payload(&bytes) {
-                                    if session.forward_client_task_frame(channel_id, sub_cmd, sub_payload.to_vec()).is_err() {
+            // Bidirectional proxy loop between client channel and HdcSession
+            loop {
+                tokio::select! {
+                    cli_res = read_channel_frame(&mut stream) => {
+                        match cli_res {
+                            Ok(Some(bytes)) => {
+                                if interactive_shell {
+                                    if session.send_frame(channel_id, HdcCommand::ShellData as u16, bytes).is_err() {
                                         break;
+                                    }
+                                } else if is_passthrough {
+                                    if let Ok((sub_cmd, sub_payload)) = decode_channel_cmd_payload(&bytes) {
+                                        if session.forward_client_task_frame(channel_id, sub_cmd, sub_payload.to_vec()).is_err() {
+                                            break;
+                                        }
                                     }
                                 }
                             }
+                            Ok(None) | Err(_) => break,
                         }
-                        Ok(None) | Err(_) => break,
                     }
-                }
-                pkt_opt = sess_rx.recv() => {
-                    let Some(pkt) = pkt_opt else { break; };
-                    match pkt {
-                        ChannelPacket::Raw(bytes) => {
-                            if stream.write_all(&encode_channel_frame(&bytes)).await.is_err() {
-                                break;
+                    pkt_opt = sess_rx.recv() => {
+                        let Some(pkt) = pkt_opt else { break; };
+                        match pkt {
+                            ChannelPacket::Raw(bytes) => {
+                                if stream.write_all(&encode_channel_frame(&bytes)).await.is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush().await;
                             }
-                            let _ = stream.flush().await;
-                        }
-                        ChannelPacket::Cmd { command, payload } => {
-                            let encoded = encode_channel_cmd_payload(command, &payload);
-                            if stream.write_all(&encode_channel_frame(&encoded)).await.is_err() {
-                                break;
+                            ChannelPacket::Cmd { command, payload } => {
+                                let encoded = encode_channel_cmd_payload(command, &payload);
+                                if stream.write_all(&encode_channel_frame(&encoded)).await.is_err() {
+                                    break;
+                                }
+                                let _ = stream.flush().await;
                             }
-                            let _ = stream.flush().await;
-                        }
-                        ChannelPacket::ForwardSuccess {
-                            channel_id: fwd_cid,
-                            forward_direction,
-                            task_cmd,
-                        } => {
-                            let dir_char = if forward_direction { '1' } else { '0' };
-                            let task_string = format!("{}|{dir_char}|{task_cmd}", session.connect_key);
-                            let rule = ForwardRule {
+                            ChannelPacket::ForwardSuccess {
                                 channel_id: fwd_cid,
-                                session_id: session.session_id,
-                                connect_key: session.connect_key.clone(),
                                 forward_direction,
                                 task_cmd,
-                                task_string: task_string.clone(),
-                            };
-                            self.forwards.write().unwrap().insert(task_string, rule);
-                            session.detach_client_from_forward(channel_id);
-                            detached_forward = true;
-                            break;
+                            } => {
+                                let dir_char = if forward_direction { '1' } else { '0' };
+                                let task_string = format!("{}|{dir_char}|{task_cmd}", session.connect_key);
+                                let rule = ForwardRule {
+                                    channel_id: fwd_cid,
+                                    session_id: session.session_id,
+                                    connect_key: session.connect_key.clone(),
+                                    forward_direction,
+                                    task_cmd,
+                                    task_string: task_string.clone(),
+                                };
+                                self.forwards.write().unwrap().insert(task_string, rule);
+                                session.detach_client_from_forward(channel_id);
+                                detached_forward = true;
+                                break;
+                            }
+                            ChannelPacket::Closed => break,
                         }
-                        ChannelPacket::Closed => break,
                     }
                 }
             }
-        }
 
-        if !detached_forward {
-            self.permits.lock().unwrap().remove(&channel_id);
-            session.unregister_channel(channel_id, true);
+            if !detached_forward {
+                self.permits.lock().unwrap().remove(&channel_id);
+                session.unregister_channel(channel_id, true);
+                // An `rport` channel is detached from the client but the reverse forwarding
+                // permit/target must stay registered for the subsequent ACTIVE_SLAVE check.
+                self.channel_targets.lock().unwrap().remove(&channel_id);
+            }
+            let _ = stream.shutdown().await;
+            return Ok(());
         }
-        let _ = stream.shutdown().await;
-        Ok(())
     }
 
-    async fn execute_local_command(
+    async fn execute_local_command<S>(
         self: &Arc<Self>,
         _channel_id: u32,
         connect_key: &str,
         fmt_cmd: &crate::translate::FormatCommand,
-        stream: &mut TcpStream,
-    ) -> Result<()> {
+        stream: &mut S,
+    ) -> Result<()>
+    where
+        S: AsyncWrite + Unpin,
+    {
         match HdcCommand::try_from_u16(fmt_cmd.cmd_flag) {
             Some(HdcCommand::CheckServer) => {
                 let ver = get_version();
-                let payload = encode_channel_cmd_payload(HdcCommand::CheckServer as u16, ver.as_bytes());
+                let payload =
+                    encode_channel_cmd_payload(HdcCommand::CheckServer as u16, ver.as_bytes());
                 let _ = stream.write_all(&encode_channel_frame(&payload)).await;
                 let _ = stream.flush().await;
             }
@@ -723,7 +959,10 @@ impl HdcServer {
                     ),
                 )
                 .await;
-                let found = discover_lan_daemons(Duration::from_millis(800))
+                // Upstream broadcasts to each interface for TIME_BASE (1s) apiece; keep the
+                // collection window open long enough for late replies (`host_tcp.cpp:64-107`).
+                let ifaces = crate::transport::tcp::discovery_interface_count().clamp(1, 8);
+                let found = discover_lan_daemons(Duration::from_secs(ifaces as u64))
                     .await
                     .unwrap_or_default();
                 let cnt = found.len();
@@ -745,36 +984,52 @@ impl HdcServer {
             }
             Some(HdcCommand::KernelTargetConnect) => {
                 let key = fmt_cmd.parameters_str().trim_end_matches('\0').to_string();
-                let already_connected = self
-                    .daemons
-                    .read()
-                    .unwrap()
-                    .get(&key)
-                    .is_some_and(|d| d.meta.conn_status == ConnStatus::Connected);
-                if already_connected {
-                    send_echo(
-                        stream,
-                        MessageLevel::Info,
-                        "Target is connected, repeat operation",
-                    )
-                    .await;
+                // Extra tokens are not a connect key (`CreateConnect` would fail); the
+                // reference reports "No target available" in this case.
+                if key.split_whitespace().count() > 1 {
+                    send_echo(stream, MessageLevel::Fail, "No target available").await;
+                } else if key.is_empty() || !supports_connect_key(&key) {
+                    // `CreateConnect` returns ERR_NO_SUPPORT (`server_for_client.cpp:664-673`).
+                    send_echo(stream, MessageLevel::Fail, "CreateConnect failed").await;
                 } else {
-                    match self.connect_and_wait_target(&key).await {
-                        Ok(_) => send_echo(stream, MessageLevel::Ok, "Connect OK").await,
-                        Err(e) => {
-                            send_echo(
-                                stream,
-                                MessageLevel::Fail,
-                                &format!("Connect failed\r\n{e}"),
-                            )
-                            .await;
+                    let already_connected = self
+                        .daemons
+                        .read()
+                        .unwrap()
+                        .get(&key)
+                        .is_some_and(|d| d.meta.conn_status == ConnStatus::Connected);
+                    if already_connected {
+                        send_echo(
+                            stream,
+                            MessageLevel::Info,
+                            "Target is connected, repeat operation",
+                        )
+                        .await;
+                    } else {
+                        match self.connect_and_wait_target(&key, false).await {
+                            Ok(_) => send_echo(stream, MessageLevel::Ok, "Connect OK").await,
+                            Err(_) => {
+                                // Only upstream daemon fault text may accompany the error;
+                                // Rust transport io::Error details are not user-visible.
+                                let fault = self.daemon_fault(&key);
+                                send_echo(
+                                    stream,
+                                    MessageLevel::Fail,
+                                    &format!("Connect failed\r\n{fault}"),
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
             }
             Some(HdcCommand::CheckDevice) => {
                 let key = fmt_cmd.parameters_str().trim_end_matches('\0').to_string();
-                match self.connect_and_wait_target(&key).await {
+                if key.is_empty() || !supports_connect_key(&key) {
+                    send_echo(stream, MessageLevel::Fail, "CreateConnect failed").await;
+                    return Ok(());
+                }
+                match self.connect_and_wait_target(&key, true).await {
                     Ok(meta) => {
                         let ver = if meta.version.is_empty() {
                             get_version()
@@ -784,11 +1039,12 @@ impl HdcServer {
                         self.remove_daemon_session(&key);
                         send_echo(stream, MessageLevel::Ok, &ver).await;
                     }
-                    Err(e) => {
+                    Err(_) => {
+                        let fault = self.daemon_fault(&key);
                         send_echo(
                             stream,
                             MessageLevel::Fail,
-                            &format!("Connect failed\r\n{e}"),
+                            &format!("Connect failed\r\n{fault}"),
                         )
                         .await;
                     }
@@ -803,12 +1059,7 @@ impl HdcServer {
             Some(HdcCommand::KernelTargetReconnect) => {
                 let key = fmt_cmd.parameters_str().trim_end_matches('\0').to_string();
                 if key.is_empty() {
-                    send_echo(
-                        stream,
-                        MessageLevel::Fail,
-                        "Usage: reconnect <target-key>",
-                    )
-                    .await;
+                    send_echo(stream, MessageLevel::Fail, "Usage: reconnect <target-key>").await;
                 } else {
                     let daemons = self.list_daemons();
                     let found = daemons.into_iter().find(|d| d.connect_key == key);
@@ -845,12 +1096,8 @@ impl HdcServer {
                                     .retain(|m| m != &d.usb_mount_point);
                             }
                             self.remove_daemon_session(&key);
-                            send_echo(
-                                stream,
-                                MessageLevel::Ok,
-                                &format!("Reconnecting {key} ..."),
-                            )
-                            .await;
+                            send_echo(stream, MessageLevel::Ok, &format!("Reconnecting {key} ..."))
+                                .await;
                         }
                     }
                 }
@@ -865,7 +1112,7 @@ impl HdcServer {
                     .map(|d| d.connect_key);
                 match any_key {
                     None => send_echo(stream, MessageLevel::Fail, "No target available").await,
-                    Some(k) => match self.connect_and_wait_target(&k).await {
+                    Some(k) => match self.connect_and_wait_target(&k, false).await {
                         Ok(_) => send_echo(stream, MessageLevel::Ok, "Connect OK").await,
                         Err(e) => {
                             send_echo(
@@ -930,6 +1177,10 @@ impl HdcServer {
                     .await;
                 }
             }
+            Some(HdcCommand::KernelEnableKeepalive) => {
+                // `hChannel->keepAlive = true`; the channel loop stays open
+                // (`server_for_client.cpp:968-974`, `channel.cpp:196-203`). No echo.
+            }
             Some(HdcCommand::ServiceStart) => {
                 let err_opt = self.last_error.lock().unwrap().take();
                 if let Some(err) = err_opt {
@@ -948,9 +1199,7 @@ impl HdcServer {
                 {
                     if let Some(existing) = self.subservers.check_existing(&serial) {
                         existing
-                    } else if let Ok(formatted) =
-                        crate::config::format_server_listen_string(&listen)
-                    {
+                    } else if let Ok(formatted) = crate::subserver::format_subserver_port(&listen) {
                         self.subservers.spawn_subserver(&serial, &formatted)
                     } else {
                         SubserverStatus::ParamError
@@ -972,7 +1221,11 @@ impl HdcServer {
         Ok(())
     }
 
-    async fn connect_and_wait_target(self: &Arc<Self>, key: &str) -> Result<DaemonMeta> {
+    async fn connect_and_wait_target(
+        self: &Arc<Self>,
+        key: &str,
+        is_check: bool,
+    ) -> Result<DaemonMeta> {
         let already = self
             .daemons
             .read()
@@ -986,23 +1239,30 @@ impl HdcServer {
             {
                 let port_path = key.strip_prefix("uart:").unwrap_or(key);
                 let file = crate::transport::uart::open_os_serial(port_path, UART_DEFAULT_BAUD)?;
-                let sid: u32 = rand::thread_rng().gen_range(1..u32::MAX);
+                let sid = allocate_session_id();
                 let tp = UartLinkTransport::new(file, sid);
-                self.attach_transport(key.to_string(), None, Box::new(tp))
+                self.attach_transport_with_id(key.to_string(), None, Box::new(tp), sid, is_check)
             }
             #[cfg(not(unix))]
             {
+                let _ = key;
                 return Err(HdcError::Uart(
                     "OS serial connect unsupported on this platform".to_string(),
                 ));
             }
         } else {
-            self.connect_tcp_target(key).await?
+            self.connect_tcp_target_mode(key, is_check).await?
         };
 
         match handle.wait_handshake(Duration::from_secs(6)).await {
             HandshakeOutcome::Connected | HandshakeOutcome::Unauthorized(_) => Ok(handle.meta()),
-            HandshakeOutcome::Failed(reason) => Err(HdcError::ConnectionFailed(reason)),
+            HandshakeOutcome::Failed(reason) => {
+                if is_key_or_auth_failure(&reason) {
+                    *self.last_error.lock().unwrap() =
+                        Some(format!("{E000005_PREFIX}{E000005_BODY}"));
+                }
+                Err(HdcError::ConnectionFailed(reason))
+            }
             HandshakeOutcome::Pending => Err(HdcError::Timeout("handshake timeout".to_string())),
         }
     }
@@ -1055,7 +1315,38 @@ impl HdcServer {
         true
     }
 
-    fn find_alive_session(&self, connect_key: &str) -> std::result::Result<HdcSessionHandle, String> {
+    fn has_exactly_one_alive_session(&self) -> bool {
+        self.daemons
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| {
+                e.meta.conn_status == ConnStatus::Connected
+                    && e.session
+                        .as_ref()
+                        .is_some_and(|s| s.is_alive() && s.is_handshake_ok())
+            })
+            .count()
+            == 1
+    }
+
+    /// Upstream daemon fault text (`HDaemonInfo::faultInfo`), if any.
+    fn daemon_fault(&self, key: &str) -> String {
+        let map = self.daemons.read().unwrap();
+        let Some(entry) = map.get(key) else {
+            return String::new();
+        };
+        entry
+            .session
+            .as_ref()
+            .map(|s| s.meta().fault_info)
+            .unwrap_or_else(|| entry.meta.fault_info.clone())
+    }
+
+    fn find_alive_session(
+        &self,
+        connect_key: &str,
+    ) -> std::result::Result<HdcSessionHandle, String> {
         let map = self.daemons.read().unwrap();
         let entry = if connect_key == CMDSTR_CONNECT_ANY {
             let connected: Vec<_> = map
@@ -1109,6 +1400,9 @@ impl HdcServer {
         true
     }
 
+    /// Registers a host receive/forward permit. Mirrors `RegisterHostPermit`
+    /// (`server_for_client.cpp:990-1010`): invalid re-registration removes any stale permit,
+    /// duplicate registration is rejected without overwriting the existing one.
     fn register_host_permit(
         &self,
         channel_id: u32,
@@ -1118,27 +1412,32 @@ impl HdcServer {
     ) {
         let s = String::from_utf8_lossy(parameters);
         let args = split_command_to_args(&s);
-        if args.is_empty() {
-            return;
-        }
-        if cmd_flag == HdcCommand::FileInit as u16 && args[0] == "recv" {
-            if let Some(target) = parse_recv_permit_target(&args) {
-                self.permits.lock().unwrap().insert(
-                    channel_id,
-                    HostReceivePermit { session_id, target },
-                );
+        let target = if cmd_flag == HdcCommand::FileInit as u16 {
+            if args.first().is_some_and(|a| a == "recv") {
+                parse_recv_permit_target(&args)
+            } else {
+                None
             }
         } else if cmd_flag == HdcCommand::ForwardInit as u16
-            && (args[0] == "fport" || args[0] == "rport")
+            && args.first().is_some_and(|a| a == "fport" || a == "rport")
             && args.len() >= 3
         {
-            self.permits.lock().unwrap().insert(
-                channel_id,
-                HostReceivePermit {
-                    session_id,
-                    target: args[2].clone(),
-                },
-            );
+            Some(args[2].clone())
+        } else {
+            None
+        };
+
+        let mut permits = self.permits.lock().unwrap();
+        match target {
+            Some(target) => {
+                // `std::map::emplace`: the first registration wins; duplicates are rejected.
+                permits
+                    .entry(channel_id)
+                    .or_insert(HostReceivePermit { session_id, target });
+            }
+            None => {
+                permits.remove(&channel_id);
+            }
         }
     }
 }
@@ -1156,14 +1455,14 @@ pub fn pullup_server(listen_str: &str, log_level: u8) -> Result<()> {
     Ok(())
 }
 
-async fn send_echo(s: &mut TcpStream, level: MessageLevel, msg: &str) {
+async fn send_echo<S: AsyncWrite + Unpin>(s: &mut S, level: MessageLevel, msg: &str) {
     let line = format_echo_line(level, msg);
     let _ = s.write_all(&encode_channel_frame(line.as_bytes())).await;
     let _ = s.flush().await;
 }
 
-/// Reads one 4-byte BE length-prefixed channel frame from TCP stream.
-pub async fn read_channel_frame(stream: &mut TcpStream) -> Result<Option<Vec<u8>>> {
+/// Reads one 4-byte BE length-prefixed channel frame from a client stream.
+pub async fn read_channel_frame<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Vec<u8>>> {
     let mut hdr = [0u8; 4];
     match stream.read_exact(&mut hdr).await {
         Ok(_) => {}
@@ -1214,10 +1513,7 @@ fn strip_remote_token(params: &mut Vec<u8>) -> bool {
 }
 
 fn is_host_receive_child_path(path: &str) -> bool {
-    !path.contains('\0')
-        && path
-            .split(['/', '\\'])
-            .all(|seg| seg != "..")
+    !path.contains('\0') && path.split(['/', '\\']).all(|seg| seg != "..")
 }
 
 fn parse_recv_permit_target(args: &[String]) -> Option<String> {
@@ -1250,4 +1546,293 @@ fn parse_recv_permit_target(args: &[String]) -> Option<String> {
     let local = if path_count == 1 { "." } else { &last_path };
     let resolved = resolve_relative(&cwd, local);
     (!resolved.is_empty()).then_some(resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hdc_proto::enums::AuthType;
+    use hdc_proto::serial_struct::SessionHandShake;
+    use hdc_proto::tlv::StringTlvMap;
+    use hdc_proto::SessionFrame;
+    use std::sync::OnceLock;
+    use tempfile::TempDir;
+    use tokio::net::TcpStream;
+
+    static TEST_HOME: OnceLock<TempDir> = OnceLock::new();
+
+    fn ensure_isolated_home() {
+        let dir = TEST_HOME.get_or_init(|| {
+            let dir = TempDir::new_in("/tmp").unwrap();
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("TMPDIR", dir.path());
+            dir
+        });
+        std::env::set_var("HOME", dir.path());
+        std::env::set_var("TMPDIR", dir.path());
+    }
+
+    fn clean_env() -> EnvConfig {
+        let mut env = EnvConfig::from_env();
+        env.encrypt_tcp = false;
+        env.heartbeat_enabled = false;
+        env.cmd_record = false;
+        env
+    }
+
+    async fn test_server() -> Arc<HdcServer> {
+        ensure_isolated_home();
+        let srv = HdcServer::bind("127.0.0.1:0", RuntimeConfig::default(), clean_env())
+            .await
+            .unwrap();
+        // Isolate tests from any real USB device on the host.
+        srv.set_usb_autoscan(false);
+        srv
+    }
+
+    /// Reads one daemon-side `SessionFrame` (PayloadHead framing, not the 4-byte channel prefix).
+    async fn read_session_frame(stream: &mut TcpStream) -> Option<SessionFrame> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            if let Ok(Some((frame, consumed))) = SessionFrame::try_decode(&buf) {
+                buf.drain(..consumed);
+                return Some(frame);
+            }
+            match stream.read(&mut tmp).await {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    }
+
+    /// Minimal daemon that completes host auth with an AUTH_OK reply.
+    async fn start_mock_daemon(emgmsg: &str) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let emgmsg = emgmsg.to_string();
+        let task = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            loop {
+                let Some(frame) = read_session_frame(&mut sock).await else {
+                    break;
+                };
+                if frame.channel_id == 0 && frame.command == HdcCommand::KernelHandshake as u16 {
+                    let mut tlv = StringTlvMap::new();
+                    tlv.append(TAG_DEVNAME, "mock-dev");
+                    if !emgmsg.is_empty() {
+                        tlv.append(TAG_EMGMSG, &emgmsg);
+                    }
+                    let hs = SessionHandShake {
+                        banner: HANDSHAKE_MESSAGE.to_string(),
+                        auth_type: AuthType::Ok as u8,
+                        session_id: 1,
+                        connect_key: String::new(),
+                        buf: tlv.encode(),
+                        version: "Ver: 3.0.0b".to_string(),
+                    };
+                    let reply = SessionFrame {
+                        channel_id: 0,
+                        command: HdcCommand::KernelHandshake as u16,
+                        payload: hs.encode_to_vec(),
+                    };
+                    if sock.write_all(&reply.encode()).await.is_err() {
+                        break;
+                    }
+                    let _ = sock.flush().await;
+                }
+            }
+        });
+        (addr, task)
+    }
+
+    async fn open_channel(addr: &str, key: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let banner = read_channel_frame(&mut stream).await.unwrap().unwrap();
+        let srv_hs = ChannelHandShake::decode(&banner).unwrap();
+        let mut hs = ChannelHandShake::from_client_checked(srv_hs.banner, key, false).unwrap();
+        hs.version = srv_hs.version;
+        stream
+            .write_all(&encode_channel_frame(&hs.encode_checked().unwrap()))
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+        stream
+    }
+
+    async fn send_command(stream: &mut TcpStream, command: &str) {
+        let mut bytes = command.as_bytes().to_vec();
+        bytes.push(0);
+        stream
+            .write_all(&encode_channel_frame(&bytes))
+            .await
+            .unwrap();
+        stream.flush().await.unwrap();
+    }
+
+    async fn read_until_eof(stream: &mut TcpStream) -> String {
+        let mut out = Vec::new();
+        while let Ok(Some(bytes)) = read_channel_frame(stream).await {
+            out.extend_from_slice(&bytes);
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    async fn channel_command(addr: &str, key: &str, command: &str) -> String {
+        let mut stream = open_channel(addr, key).await;
+        send_command(&mut stream, command).await;
+        read_until_eof(&mut stream).await
+    }
+
+    async fn one_frame(stream: &mut TcpStream) -> Option<String> {
+        match tokio::time::timeout(Duration::from_secs(2), read_channel_frame(stream)).await {
+            Ok(Ok(Some(bytes))) => Some(String::from_utf8_lossy(&bytes).into_owned()),
+            _ => None,
+        }
+    }
+
+    async fn start_serving(srv: &Arc<HdcServer>) -> (String, tokio::task::JoinHandle<()>) {
+        let addr = srv.listen_connect_string();
+        let run = Arc::clone(srv);
+        let task = tokio::spawn(async move {
+            let _ = run.serve().await;
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn emgmsg_blocks_forwarding_and_closes_channel() {
+        let (d_key, d_task) = start_mock_daemon("device unauthorized").await;
+        let srv = test_server().await;
+        let handle = srv.connect_tcp_target(&d_key).await.unwrap();
+        let outcome = handle.wait_handshake(Duration::from_secs(5)).await;
+        assert!(
+            matches!(
+                outcome,
+                HandshakeOutcome::Connected | HandshakeOutcome::Unauthorized(_)
+            ),
+            "outcome={outcome:?}"
+        );
+        let (addr, serve_task) = start_serving(&srv).await;
+
+        let out = channel_command(&addr, &d_key, "shell").await;
+        assert!(out.contains("[Fail]device unauthorized"), "out={out:?}");
+
+        srv.shutdown();
+        serve_task.abort();
+        d_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unbound_channel_uses_local_default_and_explicit_bogus_key_fails() {
+        let srv = test_server().await;
+        let (addr, serve_task) = start_serving(&srv).await;
+        let need_key = "ExecuteCommand need connect-key? please confirm a device by help info";
+        for cmd in [
+            "file send /tmp/a /data/local/tmp/b",
+            "install /tmp/x.hap",
+            "shell",
+            "target boot",
+        ] {
+            let out = channel_command(&addr, "", cmd).await;
+            assert!(out.contains(need_key), "cmd={cmd} out={out:?}");
+        }
+        // `auto_connect_key` maps an empty key to "any"; with no daemon this is still unbound.
+        let out = channel_command(&addr, CMDSTR_CONNECT_ANY, "install /tmp/x.hap").await;
+        assert!(out.contains(need_key), "out={out:?}");
+
+        // An explicit unresolved key is bound and must produce the Not-match diagnostic.
+        let out = channel_command(&addr, "bogus-key", "shell").await;
+        assert!(
+            out.contains("Not match target founded, check connect-key please"),
+            "out={out:?}"
+        );
+
+        let out = channel_command(&addr, "", "list targets -v").await;
+        assert_eq!(out, "[Empty]\r\n");
+
+        srv.shutdown();
+        serve_task.abort();
+    }
+
+    #[tokio::test]
+    async fn keepalive_channel_survives_parse_errors_and_multiple_commands() {
+        let srv = test_server().await;
+        let (addr, serve_task) = start_serving(&srv).await;
+        let mut stream = open_channel(&addr, "").await;
+
+        send_command(&mut stream, "alive").await;
+        // Unknown command: parse error channel must stay alive because keepAlive is set.
+        send_command(&mut stream, "definitely-not-a-command").await;
+        let first = one_frame(&mut stream).await.expect("parse error echo");
+        assert!(first.contains("[Fail]"), "first={first:?}");
+
+        // Second command on the same channel.
+        send_command(&mut stream, "list targets").await;
+        let second = one_frame(&mut stream).await.expect("second command echo");
+        assert_eq!(second, "[Empty]\r\n");
+
+        srv.shutdown();
+        serve_task.abort();
+    }
+
+    #[tokio::test]
+    async fn duplicate_host_permit_is_rejected_and_invalid_removes_stale() {
+        let srv = test_server().await;
+        srv.register_host_permit(
+            1,
+            10,
+            HdcCommand::FileInit as u16,
+            b"recv -cwd /tmp remote /tmp/first",
+        );
+        let first = srv.permits.lock().unwrap().get(&1).cloned().unwrap();
+        assert_eq!(first.session_id, 10);
+
+        // Duplicate registration must not overwrite the existing permit.
+        srv.register_host_permit(
+            1,
+            20,
+            HdcCommand::FileInit as u16,
+            b"recv -cwd /tmp remote /tmp/second",
+        );
+        let still = srv.permits.lock().unwrap().get(&1).cloned().unwrap();
+        assert_eq!(still.session_id, first.session_id);
+        assert_eq!(still.target, first.target);
+
+        // Invalid re-registration removes the stale permit.
+        srv.register_host_permit(1, 20, HdcCommand::FileInit as u16, b"recv");
+        assert!(srv.permits.lock().unwrap().get(&1).is_none());
+
+        srv.shutdown();
+    }
+
+    #[tokio::test]
+    async fn tconn_and_checkdevice_error_paths_match_upstream() {
+        let srv = test_server().await;
+        let (addr, serve_task) = start_serving(&srv).await;
+
+        // Empty/unsupported key -> CreateConnect failed.
+        let out = channel_command(&addr, "", "tconn").await;
+        assert!(out.contains("[Fail]CreateConnect failed"), "out={out:?}");
+
+        // Extra tokens -> No target available.
+        let out = channel_command(&addr, "", "tconn foo bar").await;
+        assert!(out.contains("[Fail]No target available"), "out={out:?}");
+
+        // Accepted TCP key that cannot connect -> Connect failed without Rust io details.
+        let out = channel_command(&addr, "", "tconn 127.0.0.1:1").await;
+        assert!(out.contains("[Fail]Connect failed"), "out={out:?}");
+        assert!(!out.contains("invalid argument"), "out={out:?}");
+        assert!(!out.contains("os error"), "out={out:?}");
+
+        // checkdevice with a bad key -> CreateConnect failed.
+        let out = channel_command(&addr, "", "checkdevice bogus").await;
+        assert!(out.contains("[Fail]CreateConnect failed"), "out={out:?}");
+
+        srv.shutdown();
+        serve_task.abort();
+    }
 }

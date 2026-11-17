@@ -12,6 +12,39 @@ pub const STRING_TLV_TAG_LEN: usize = 16;
 pub const STRING_TLV_VAL_LEN: usize = 16;
 pub const STRING_TLV_MIN_LEN: usize = STRING_TLV_TAG_LEN + STRING_TLV_VAL_LEN;
 
+/// C `atoi` semantics: skip leading whitespace, optional sign, then accumulate
+/// digits, stopping at the first non-digit. No digits yields 0.
+fn parse_atoi(bytes: &[u8]) -> i64 {
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut sign = 1i64;
+    if i < bytes.len() {
+        match bytes[i] {
+            b'-' => {
+                sign = -1;
+                i += 1;
+            }
+            b'+' => i += 1,
+            _ => {}
+        }
+    }
+    let start = i;
+    let mut value = 0i64;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    if i == start {
+        0
+    } else {
+        sign.saturating_mul(value)
+    }
+}
+
 /// String-encoded TLV map matching `Hdc::Base::TlvAppend` and `TlvToStringMap`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StringTlvMap {
@@ -46,32 +79,40 @@ impl StringTlvMap {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let s = String::from_utf8_lossy(bytes);
-        if s.len() < STRING_TLV_MIN_LEN {
+        if bytes.len() < STRING_TLV_MIN_LEN {
             return Err(ProtoError::Truncated("StringTlv"));
         }
         let mut map = Self::new();
-        let mut rest = s.as_ref();
+        let mut rest = bytes;
         while rest.len() >= STRING_TLV_MIN_LEN {
+            // Work on raw bytes so invalid UTF-8 cannot shift the fixed 16-byte
+            // boundaries. C++ stores the trimmed tag/value bytes verbatim; the
+            // `String` API here lossily converts only for display/storage.
             let raw_tag = &rest[..STRING_TLV_TAG_LEN];
-            let tag = raw_tag.replace(' ', "");
+            let tag_bytes: Vec<u8> = raw_tag.iter().copied().filter(|&b| b != b' ').collect();
+            let tag = String::from_utf8_lossy(&tag_bytes).into_owned();
             rest = &rest[STRING_TLV_TAG_LEN..];
 
             let raw_len = &rest[..STRING_TLV_VAL_LEN];
-            let len_str = raw_len.replace(' ', "");
-            let len: usize = len_str
-                .parse()
-                .map_err(|_| ProtoError::MalformedTlv("invalid StringTlv length"))?;
+            // C++ `TrimSubString(vallen, " ")` removes every space, then `atoi`
+            // (`base.cpp:2871`): a non-numeric field parses as 0 and decoding
+            // continues rather than failing.
+            let len_bytes: Vec<u8> = raw_len.iter().copied().filter(|&b| b != b' ').collect();
+            let len = parse_atoi(&len_bytes);
             rest = &rest[STRING_TLV_VAL_LEN..];
 
+            if len < 0 {
+                return Err(ProtoError::MalformedTlv("negative StringTlv length"));
+            }
+            let len = len as usize;
             if rest.len() < len {
                 return Err(ProtoError::Truncated("StringTlv value"));
             }
-            let val = &rest[..len];
+            let val = String::from_utf8_lossy(&rest[..len]).into_owned();
             rest = &rest[len..];
 
-            map.entries.insert(tag.clone(), val.to_string());
-            map.ordered_pairs.push((tag, val.to_string()));
+            map.entries.insert(tag.clone(), val.clone());
+            map.ordered_pairs.push((tag, val));
         }
         Ok(map)
     }
@@ -121,32 +162,52 @@ impl TlvBuf {
         Self::from_bytes_with_valid_tags(bytes, BTreeSet::new())
     }
 
+    /// Mirrors the C++ `TlvBuf(const uint8_t*, uint32_t, validtags)` constructor:
+    /// malformed input never reports an error -- the map is cleared and an empty
+    /// buffer is returned. The supplied valid-tag set is always retained, exactly
+    /// like the upstream delegating constructor.
     pub fn from_bytes_with_valid_tags(bytes: &[u8], valid_tags: BTreeSet<u32>) -> Result<Self> {
-        let mut buf = Self::with_valid_tags(valid_tags);
         if bytes.is_empty() {
-            return Err(ProtoError::Truncated("empty TlvBuf"));
+            return Ok(Self {
+                map: BTreeMap::new(),
+                valid_tags,
+            });
         }
+        let mut map = BTreeMap::new();
         let mut pos = 0usize;
         while pos < bytes.len() {
             if bytes.len() - pos < TLV_HEAD_SIZE {
-                return Err(ProtoError::Truncated("TlvBuf header"));
+                return Ok(Self {
+                    map: BTreeMap::new(),
+                    valid_tags,
+                });
             }
             let tag = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
             pos += 4;
             let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
             pos += 4;
-            if len == 0 || len > bytes.len() - pos || len > TLV_VALUE_MAX_LEN {
-                return Err(ProtoError::MalformedTlv("invalid TLV length"));
+            if len == 0
+                || len > bytes.len() - pos
+                || len > TLV_VALUE_MAX_LEN
+                || map.contains_key(&tag)
+            {
+                return Ok(Self {
+                    map: BTreeMap::new(),
+                    valid_tags,
+                });
             }
-            if !buf.append_bytes(tag, &bytes[pos..pos + len]) {
-                return Err(ProtoError::MalformedTlv("duplicate or invalid TLV tag"));
-            }
+            map.insert(tag, bytes[pos..pos + len].to_vec());
             pos += len;
         }
-        Ok(buf)
+        Ok(Self { map, valid_tags })
     }
 
+    /// C++ `TlvBuf::Clear` (`tlv.cpp:76-87`) is a no-op when the map is already
+    /// empty, so registered valid tags survive in that case.
     pub fn clear(&mut self) {
+        if self.map.is_empty() {
+            return;
+        }
         self.map.clear();
         self.valid_tags.clear();
     }
@@ -180,16 +241,11 @@ impl TlvBuf {
         if self.map.is_empty() || self.valid_tags.is_empty() {
             return false;
         }
-        self.map
-            .keys()
-            .any(|tag| !self.valid_tags.contains(tag))
+        self.map.keys().any(|tag| !self.valid_tags.contains(tag))
     }
 
     pub fn byte_len(&self) -> usize {
-        self.map
-            .values()
-            .map(|v| TLV_HEAD_SIZE + v.len())
-            .sum()
+        self.map.values().map(|v| TLV_HEAD_SIZE + v.len()).sum()
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -240,5 +296,77 @@ mod tests {
         let mut tb_invalid = parsed;
         assert!(tb_invalid.append_bytes(5, &[1]));
         assert!(tb_invalid.contain_invalid_tag());
+    }
+
+    #[test]
+    fn string_tlv_non_numeric_length_is_zero_and_continues() {
+        // Non-numeric length field: C++ `atoi` yields 0 and the loop continues.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"tag");
+        raw.resize(STRING_TLV_TAG_LEN, b' ');
+        raw.extend_from_slice(b"xyz");
+        raw.resize(STRING_TLV_TAG_LEN + STRING_TLV_VAL_LEN, b' ');
+        raw.extend_from_slice(b"value");
+
+        let decoded = StringTlvMap::decode(&raw).unwrap();
+        assert_eq!(decoded.get("tag"), Some(""));
+        assert_eq!(decoded.entries.len(), 1);
+
+        // `atoi` stops at the first non-digit ("2abc" -> 2).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"num");
+        raw.resize(STRING_TLV_TAG_LEN, b' ');
+        raw.extend_from_slice(b"2abc");
+        raw.resize(STRING_TLV_TAG_LEN + STRING_TLV_VAL_LEN, b' ');
+        raw.extend_from_slice(b"hi");
+        let decoded = StringTlvMap::decode(&raw).unwrap();
+        assert_eq!(decoded.get("num"), Some("hi"));
+
+        // Negative lengths are rejected (`base.cpp:2871-2873`).
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"neg");
+        raw.resize(STRING_TLV_TAG_LEN, b' ');
+        raw.extend_from_slice(b"-1");
+        raw.resize(STRING_TLV_TAG_LEN + STRING_TLV_VAL_LEN, b' ');
+        assert!(StringTlvMap::decode(&raw).is_err());
+    }
+
+    #[test]
+    fn binary_tlv_malformed_clears_and_returns_empty() {
+        // Empty / truncated header / zero length / duplicate tag all clear the map
+        // instead of surfacing an error, matching `tlv.cpp:40-63`.
+        assert_eq!(TlvBuf::from_bytes(&[]).unwrap().byte_len(), 0);
+        assert_eq!(TlvBuf::from_bytes(&[1, 0, 0, 0, 5]).unwrap().byte_len(), 0);
+        assert_eq!(
+            TlvBuf::from_bytes(&[1, 0, 0, 0, 0, 0, 0, 0])
+                .unwrap()
+                .byte_len(),
+            0
+        );
+
+        let mut dup = Vec::new();
+        dup.extend_from_slice(&1u32.to_le_bytes());
+        dup.extend_from_slice(&1u32.to_le_bytes());
+        dup.push(0xAA);
+        dup.extend_from_slice(&1u32.to_le_bytes());
+        dup.extend_from_slice(&1u32.to_le_bytes());
+        dup.push(0xBB);
+        assert_eq!(TlvBuf::from_bytes(&dup).unwrap().byte_len(), 0);
+    }
+
+    #[test]
+    fn malformed_binary_tlv_retains_valid_tags() {
+        // The delegating constructor sets valid tags after parsing, and `Clear`
+        // is a no-op on an empty map, so registered tags survive malformed input.
+        let mut tb: TlvBuf =
+            TlvBuf::from_bytes_with_valid_tags(&[1, 0, 0, 0, 5], BTreeSet::from([1, 2])).unwrap();
+        assert!(tb.append_bytes(9, &[0xAA]));
+        assert!(tb.contain_invalid_tag());
+
+        // `clear()` on an empty map leaves valid tags intact.
+        let mut empty = TlvBuf::with_valid_tags(BTreeSet::from([1, 2]));
+        empty.clear();
+        assert!(empty.append_bytes(9, &[0xAA]));
+        assert!(empty.contain_invalid_tag());
     }
 }

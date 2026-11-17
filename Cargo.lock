@@ -510,6 +510,7 @@ dependencies = [
  "rsa",
  "sha1",
  "sha2",
+ "socket2",
  "tar",
  "tempfile",
  "thiserror 2.0.21",

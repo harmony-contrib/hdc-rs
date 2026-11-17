@@ -32,6 +32,8 @@ pub enum ProtoError {
     ChecksumMismatch,
     #[error("malformed TLV: {0}")]
     MalformedTlv(&'static str),
+    #[error("invalid handshake: {0}")]
+    InvalidHandshake(&'static str),
     #[error("invalid tar archive: {0}")]
     InvalidTar(&'static str),
     #[error("LZ4 error: {0}")]

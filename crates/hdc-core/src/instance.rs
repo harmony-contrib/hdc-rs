@@ -140,11 +140,7 @@ pub fn acquire_server_lock(tmp_dir: &Path) -> std::io::Result<Option<ServerLockG
     {
         let name = windows_mutex_name(tmp_dir);
         let handle = unsafe {
-            windows_sys::Win32::System::Threading::CreateMutexW(
-                std::ptr::null(),
-                1,
-                name.as_ptr(),
-            )
+            windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 1, name.as_ptr())
         };
         if handle.is_null() {
             if let Ok(mut set) = active_locks().lock() {
@@ -195,7 +191,7 @@ fn try_fcntl_wrlck(file: &File) -> std::io::Result<bool> {
         l_start: 0,
         l_len: 0,
         l_pid: 0,
-        l_type: libc::F_WRLCK,
+        l_type: libc::F_WRLCK as i16,
         l_whence: libc::SEEK_SET as i16,
     };
     // SAFETY: valid open fd and initialized flock struct.
@@ -204,10 +200,7 @@ fn try_fcntl_wrlck(file: &File) -> std::io::Result<bool> {
         Ok(true)
     } else {
         let err = std::io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::EACCES) | Some(libc::EAGAIN)
-        ) {
+        if matches!(err.raw_os_error(), Some(libc::EACCES) | Some(libc::EAGAIN)) {
             Ok(false)
         } else {
             Err(err)
@@ -235,6 +228,13 @@ pub fn write_server_instance_info(tmp_dir: &Path, endpoint: &str) -> std::io::Re
     }
     fs::rename(tmp_path, path)?;
     Ok(())
+}
+
+/// Removes `.HDCServer.info` and the `.HDCServer.pid` lock file on graceful exit
+/// (`ClearInstanceResource` in `src/host/server.cpp:45-89`).
+pub fn clear_server_instance_files(tmp_dir: &Path) {
+    let _ = fs::remove_file(info_file_path_in(tmp_dir));
+    let _ = fs::remove_file(pid_file_path_in(tmp_dir));
 }
 
 /// Inspects `.HDCServer.info` & `.HDCServer.pid` to detect endpoint conflicts (`[E002116]`),

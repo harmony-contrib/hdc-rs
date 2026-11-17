@@ -5,7 +5,11 @@ pub const SIZE_THREAD_POOL_MAX: usize = 256;
 pub const GLOBAL_TIMEOUT_SECS: u64 = 30;
 pub const USB_SEND_TIMEOUT_SECS: u64 = 5;
 pub const DEFAULT_PORT: u16 = 8710;
-pub const MAX_LOG_FILE_COUNT: u16 = 300;
+/// Upstream default (`define.h:30-34`). `300` only applies when
+/// `FEATURE_HOST_LOG_COMPRESS` is defined, which is not enabled by default.
+pub const MAX_LOG_FILE_COUNT: u16 = 30;
+/// Compressed-log rotation limit under `FEATURE_HOST_LOG_COMPRESS`.
+pub const MAX_LOG_FILE_COUNT_COMPRESSED: u16 = 300;
 pub const MAX_LOG_FILE_SIZE: u64 = 100 * 1024 * 1024;
 pub const MAX_LOG_DIR_SIZE: u64 = 3 * 1024 * 1024 * 1024;
 pub const CMD_LOG_FILE_NAME: &str = "hdc-cmd.log";
@@ -59,7 +63,12 @@ pub const PAYLOAD_PREFIX_RESERVE: usize = 64;
 pub const HDC_TIME_CONVERT_BASE: u64 = 1_000_000_000;
 pub const MAX_TRANSFER_BUF_FACTOR: f64 = 0.8;
 pub const MAX_UART_SIZE_IOBUF: usize = 4096;
-pub const UART_DEFAULT_BAUD: u32 = 921_600;
+/// Host default when a UART connect key carries only a port name
+/// (`uart.h:171 DEFAULT_BAUD_RATE_VALUE`, applied at `host_uart.cpp:789-792`).
+/// The help text saying 921600 is stale upstream too.
+pub const UART_DEFAULT_BAUD: u32 = 1_500_000;
+/// Explicitly supported legacy baud rate (used by `tconn COM5,921600` and tests).
+pub const UART_BAUD_921600: u32 = 921_600;
 pub const UART_DAEMON_BAUD: u32 = 1_500_000;
 pub const HEARTBEAT_INTERVAL_MS: u64 = 5000;
 pub const SSL_HANDSHAKE_FINISHED_WAIT_MS: u64 = 300;
@@ -71,6 +80,16 @@ pub const START_CMD_WAIT_TIME_MS: u64 = 3000;
 
 pub const BUNDLE_MIN_SIZE: usize = 7;
 pub const BUNDLE_MAX_SIZE: usize = 128;
+
+// Forward-port parsing and remote-command helpers (`define.h:97-104`).
+pub const FORWORD_PORT_RM_BUF_SIZE: u16 = 9;
+pub const FORWORD_PORT_OTHER_BUF_SIZE: u16 = 6;
+pub const CMD_REMOTE_SIZE: u16 = 8;
+pub const PORT_MAX_LEN: u16 = 5;
+/// Host-side deleted-session-id replay window (`define.h:110-114`, `HDC_HOST`).
+pub const MAX_DELETED_SESSION_ID_RECORD_COUNT: u16 = 32;
+/// Daemon-side deleted-session-id replay window (`define.h:110-114`).
+pub const MAX_DELETED_SESSION_ID_RECORD_COUNT_DAEMON: u16 = 10;
 pub const MAX_APP_PARAM_SIZE: usize = 512;
 pub const MIN_APP_PARAM_SIZE: usize = 4;
 pub const RSA_KEY_BITS: usize = 3072;
@@ -178,13 +197,17 @@ pub const JDWP_CONTROL_SOCKET_NAME: &str = "ohjpid-control";
 pub const HDC_CREDENTIAL_SOCKET_PATH: &str = "/data/hdc/hdc_huks/hdc_credential.socket";
 
 /// Decodes `HDC_VERSION_NUMBER` into `"Ver: X.Y.Zf"` (e.g. `"Ver: 3.2.0g"`).
+///
+/// Components are formatted as **lowercase hexadecimal**, matching C++
+/// `StringFormat("%x.%x.%x%c", ...)` (`base.cpp:2222-2231`). This is only
+/// observable when a component is >= 10.
 pub fn version_from_u32(v: u32) -> String {
     let major = (v >> 28) & 0x0f;
     let minor = (v >> 20) & 0xff;
     let version = (v >> 12) & 0xff;
     let fix_idx = ((v >> 8) & 0x0f) as u8;
     let fix = char::from(b'a' + fix_idx);
-    format!("Ver: {major}.{minor}.{version}{fix}")
+    format!("Ver: {major:x}.{minor:x}.{version:x}{fix}")
 }
 
 /// Returns `"Ver: 3.2.0g"`.
@@ -206,5 +229,33 @@ mod tests {
         assert_eq!(get_version(), "Ver: 3.2.0g");
         assert_eq!(get_version_with_hash(), "Ver: 3.2.0g73c487f8b34a2ba5");
         assert_eq!(version_from_u32(0x30100400), "Ver: 3.1.0e");
+    }
+
+    #[test]
+    fn version_components_are_lowercase_hex() {
+        // major=3, minor=10, version=11, fix='a' -> C++ "%x.%x.%x%c".
+        assert_eq!(version_from_u32(0x30A0_B000), "Ver: 3.a.ba");
+        // major=10, minor=15, version=16, fix='p' (15).
+        assert_eq!(version_from_u32(0xA0F1_0F00), "Ver: a.f.10p");
+        // Decimal formatting would have produced "Ver: 3.10.11a" / "Ver: 10.15.16p".
+        assert_ne!(version_from_u32(0x30A0_B000), "Ver: 3.10.11a");
+    }
+
+    #[test]
+    fn upstream_defaults_are_used() {
+        assert_eq!(MAX_LOG_FILE_COUNT, 30);
+        assert_eq!(MAX_LOG_FILE_COUNT_COMPRESSED, 300);
+        assert_eq!(UART_DEFAULT_BAUD, 1_500_000);
+        assert_eq!(UART_BAUD_921600, 921_600);
+    }
+
+    #[test]
+    fn missing_forwarding_constants_match_upstream() {
+        assert_eq!(FORWORD_PORT_RM_BUF_SIZE, 9);
+        assert_eq!(FORWORD_PORT_OTHER_BUF_SIZE, 6);
+        assert_eq!(CMD_REMOTE_SIZE, 8);
+        assert_eq!(PORT_MAX_LEN, 5);
+        assert_eq!(MAX_DELETED_SESSION_ID_RECORD_COUNT, 32);
+        assert_eq!(MAX_DELETED_SESSION_ID_RECORD_COUNT_DAEMON, 10);
     }
 }

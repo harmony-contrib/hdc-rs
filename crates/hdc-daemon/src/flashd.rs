@@ -30,12 +30,38 @@ impl FlashdTask {
             return false;
         };
         match cmd {
+            // `HostUpdater` translates `update <file>` / `flash <partition> <file>` into these
+            // init opcodes; accept them so a daemon-local task starts a transfer instead of
+            // silently dropping the channel.
+            HdcCommand::FlashdUpdateInit => {
+                self.handle_init(payload, hdc_proto::constants::CMDSTR_FLASHD_UPDATE)
+            }
+            HdcCommand::FlashdFlashInit => {
+                self.handle_init(payload, hdc_proto::constants::CMDSTR_FLASHD_FLASH)
+            }
             HdcCommand::FlashdCheck => self.handle_check(payload),
             HdcCommand::FlashdData => self.handle_data(payload).await,
             HdcCommand::FlashdErase => self.handle_erase(payload).await,
             HdcCommand::FlashdFormat => self.handle_format(payload).await,
+            // Builder/status frames are peer-originated in the full updater flow; the
+            // daemon emits its own Begin/Progress/Finish, so keep the task alive.
+            HdcCommand::FlashdBegin | HdcCommand::FlashdProgress | HdcCommand::FlashdFinish => true,
             _ => false,
         }
+    }
+
+    /// Prepares an update/flash transfer from the translated init command.
+    ///
+    /// Upstream `host_updater.cpp` uses this only on the host side; the daemon
+    /// half is completed by the following `CHECK/BEGIN/DATA/PROGRESS/FINISH`.
+    fn handle_init(&mut self, payload: &[u8], function: &str) -> bool {
+        let params = String::from_utf8_lossy(payload)
+            .trim_end_matches('\0')
+            .to_string();
+        self.buf.clear();
+        self.config.function_name = function.to_string();
+        self.config.options = params;
+        true
     }
 
     fn handle_check(&mut self, payload: &[u8]) -> bool {
@@ -96,7 +122,9 @@ impl FlashdTask {
     }
 
     async fn handle_erase(&mut self, payload: &[u8]) -> bool {
-        let s = String::from_utf8_lossy(payload).trim_end_matches('\0').to_string();
+        let s = String::from_utf8_lossy(payload)
+            .trim_end_matches('\0')
+            .to_string();
         let args = split_command_to_args(&s);
         let part = args
             .iter()
@@ -112,7 +140,9 @@ impl FlashdTask {
     }
 
     async fn handle_format(&mut self, payload: &[u8]) -> bool {
-        let s = String::from_utf8_lossy(payload).trim_end_matches('\0').to_string();
+        let s = String::from_utf8_lossy(payload)
+            .trim_end_matches('\0')
+            .to_string();
         let args: Vec<String> = split_command_to_args(&s)
             .into_iter()
             .filter(|a| a != "-f" && a != "format")
@@ -131,5 +161,186 @@ impl FlashdTask {
         let mut pkt = vec![0u8, level as u8];
         pkt.extend_from_slice(msg.as_bytes());
         self.ctx.send_peer(HdcCommand::FlashdFinish as u16, pkt);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::MemoryFlashBackend;
+    use hdc_core::tasks::{TaskContext, TaskEvent};
+    use hdc_proto::enums::CompressType;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    fn make_task() -> (
+        FlashdTask,
+        mpsc::UnboundedReceiver<TaskEvent>,
+        Arc<MemoryFlashBackend>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let ctx = TaskContext::host_default(1, 2, false, tx);
+        let backend = Arc::new(MemoryFlashBackend::default());
+        (
+            FlashdTask::new(ctx, backend.clone() as Arc<dyn FlashBackend>),
+            rx,
+            backend,
+        )
+    }
+
+    fn data_payload(bytes: &[u8]) -> Vec<u8> {
+        let pld = TransferPayload {
+            index: 0,
+            compress_type: CompressType::None as u8,
+            compress_size: bytes.len() as u32,
+            uncompress_size: bytes.len() as u32,
+        };
+        let mut payload = pld.encode_64byte_prefix().unwrap().to_vec();
+        payload.extend_from_slice(bytes);
+        payload
+    }
+
+    async fn drain(rx: &mut mpsc::UnboundedReceiver<TaskEvent>) -> Vec<TaskEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn update_init_then_check_begin_data_progress_finish() {
+        let (mut task, mut rx, backend) = make_task();
+        assert!(
+            task.command_dispatch(HdcCommand::FlashdUpdateInit as u16, b"/tmp/ota.zip\0")
+                .await
+        );
+
+        let cfg = TransferConfig {
+            file_size: 5,
+            function_name: hdc_proto::constants::CMDSTR_FLASHD_UPDATE.to_string(),
+            optional_name: "ota.zip".to_string(),
+            options: "/tmp/ota.zip".to_string(),
+            ..Default::default()
+        };
+        let mut check = vec![0u8; 8];
+        check.extend_from_slice(&cfg.encode_to_vec());
+        assert!(
+            task.command_dispatch(HdcCommand::FlashdCheck as u16, &check)
+                .await
+        );
+
+        let events = drain(&mut rx).await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TaskEvent::SendPeer { command, .. } if *command == HdcCommand::FlashdBegin as u16
+        )));
+
+        // The final data chunk completes the transfer and returns false.
+        assert!(
+            !task
+                .command_dispatch(HdcCommand::FlashdData as u16, &data_payload(b"hello"))
+                .await
+        );
+
+        let events = drain(&mut rx).await;
+        let mut progress = false;
+        let mut finish: Option<(MessageLevel, String)> = None;
+        for ev in events {
+            match ev {
+                TaskEvent::SendPeer { command, payload }
+                    if command == HdcCommand::FlashdProgress as u16 =>
+                {
+                    assert_eq!(payload, vec![100]);
+                    progress = true;
+                }
+                TaskEvent::SendPeer { command, payload }
+                    if command == HdcCommand::FlashdFinish as u16 =>
+                {
+                    finish = Some((
+                        MessageLevel::try_from(payload[1]).unwrap(),
+                        String::from_utf8_lossy(&payload[2..]).into_owned(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        assert!(progress);
+        assert_eq!(finish, Some((MessageLevel::Ok, "update finish".into())));
+        assert_eq!(
+            backend.updated_files.lock().unwrap().as_slice(),
+            &[("ota.zip".to_string(), 5)]
+        );
+    }
+
+    #[tokio::test]
+    async fn flash_init_reaches_flash_backend() {
+        let (mut task, mut rx, backend) = make_task();
+        assert!(
+            task.command_dispatch(
+                HdcCommand::FlashdFlashInit as u16,
+                b"-f boot /tmp/boot.img\0"
+            )
+            .await
+        );
+
+        let cfg = TransferConfig {
+            file_size: 4,
+            function_name: hdc_proto::constants::CMDSTR_FLASHD_FLASH.to_string(),
+            optional_name: "boot.img".to_string(),
+            options: "-f boot".to_string(),
+            ..Default::default()
+        };
+        let mut check = vec![0u8; 8];
+        check.extend_from_slice(&cfg.encode_to_vec());
+        task.command_dispatch(HdcCommand::FlashdCheck as u16, &check)
+            .await;
+        let _ = drain(&mut rx).await;
+
+        task.command_dispatch(HdcCommand::FlashdData as u16, &data_payload(b"boot"))
+            .await;
+        let events = drain(&mut rx).await;
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TaskEvent::SendPeer { command, payload }
+                if *command == HdcCommand::FlashdFinish as u16
+                    && payload.ends_with(b"flash finish")
+        )));
+        assert_eq!(
+            backend
+                .flashed_partitions
+                .lock()
+                .unwrap()
+                .get("boot")
+                .map(Vec::as_slice),
+            Some(b"boot".as_slice())
+        );
+    }
+
+    #[test]
+    fn flashd_output_strings_are_frozen() {
+        // `send_finish` payload layout is `[0, level, msg...]`.
+        let (task, mut rx, _backend) = {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let ctx = TaskContext::host_default(1, 2, false, tx);
+            (
+                FlashdTask::new(
+                    ctx,
+                    Arc::new(MemoryFlashBackend::default()) as Arc<dyn FlashBackend>,
+                ),
+                rx,
+                (),
+            )
+        };
+        task.send_finish(MessageLevel::Ok, "Erase system finish");
+        let ev = rx.try_recv().unwrap();
+        match ev {
+            TaskEvent::SendPeer { command, payload } => {
+                assert_eq!(command, HdcCommand::FlashdFinish as u16);
+                assert_eq!(&payload[..2], &[0, MessageLevel::Ok as u8]);
+                assert_eq!(&payload[2..], b"Erase system finish");
+            }
+            _ => panic!("unexpected event"),
+        }
     }
 }

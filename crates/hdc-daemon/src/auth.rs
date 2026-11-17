@@ -55,6 +55,78 @@ impl std::fmt::Debug for AuthStepOutcome {
     }
 }
 
+/// `CONNECT_VALIDATION_STATUS` (`define_enum.h:237-242`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ConnectValidation {
+    Close = 0,
+    HdcHost = 1,
+    HdcDaemon = 2,
+    HostAndDaemon = 3,
+}
+
+impl ConnectValidation {
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::HdcHost,
+            2 => Self::HdcDaemon,
+            3 => Self::HostAndDaemon,
+            _ => Self::Close,
+        }
+    }
+
+    /// Whether the daemon must enforce authentication/validation.
+    pub fn requires_auth(self) -> bool {
+        matches!(self, Self::HdcDaemon | Self::HostAndDaemon)
+    }
+}
+
+/// Enterprise connect-validation policy (`HdcValidation`).
+///
+/// Desktop/host profiles use the no-op default: validation is off and every
+/// public key is accepted, preserving pre-existing behaviour.
+pub trait ConnectValidationProvider: Send + Sync {
+    fn status(&self) -> ConnectValidation {
+        ConnectValidation::Close
+    }
+
+    fn is_valid_pubkey(&self, _pubkey_pem: &str) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopConnectValidationProvider;
+
+impl ConnectValidationProvider for NoopConnectValidationProvider {}
+
+/// Sink used to emit `[E000002]` before the blocking user-permit decision.
+pub trait AuthNotifySink: Send + Sync {
+    fn notify(&self, channel_id: u32, level: MessageLevel, msg: &str);
+}
+
+/// Ready-made sink that forwards auth notices to a session frame channel.
+///
+/// Wire it from the transport owner:
+/// ```ignore
+/// let (notify_tx, mut notify_rx) = tokio::sync::mpsc::unbounded_channel();
+/// auth_state.notify = Some(Arc::new(ChannelAuthNotifySink { tx: notify_tx }));
+/// // select! { Some(frame) = notify_rx.recv() => transport.send_frame(&frame).await, .. }
+/// ```
+pub struct ChannelAuthNotifySink {
+    pub tx: tokio::sync::mpsc::UnboundedSender<SessionFrame>,
+}
+
+impl AuthNotifySink for ChannelAuthNotifySink {
+    fn notify(&self, channel_id: u32, level: MessageLevel, msg: &str) {
+        let _ = self.tx.send(SessionFrame {
+            channel_id,
+            command: HdcCommand::KernelEcho as u16,
+            payload: encode_kernel_echo(level, msg),
+        });
+    }
+}
+
 pub struct DaemonAuthState {
     pub session_id: u32,
     pub conn_type: ConnType,
@@ -63,12 +135,15 @@ pub struct DaemonAuthState {
     pub verify_type: AuthVerifyType,
     pub peer_supports_encrypt: bool,
     pub peer_supports_heartbeat: bool,
+    pub peer_supports_conn_validation: bool,
     pub handshake_ok: bool,
     pub token_rsa: String,
     pub peer_pubkey_pem: String,
     pub auth_msg: String,
     pub pending_tls: Option<Tls13PskServer>,
     pub dev_name: Option<String>,
+    /// Per-connection sink for `[E000002]` (set by the transport owner).
+    pub notify: Option<Arc<dyn AuthNotifySink>>,
 }
 
 impl DaemonAuthState {
@@ -81,12 +156,14 @@ impl DaemonAuthState {
             verify_type: AuthVerifyType::RsaEncrypt,
             peer_supports_encrypt: false,
             peer_supports_heartbeat: false,
+            peer_supports_conn_validation: false,
             handshake_ok: false,
             token_rsa: String::new(),
             peer_pubkey_pem: String::new(),
             auth_msg: String::new(),
             pending_tls: None,
             dev_name: None,
+            notify: None,
         }
     }
 }
@@ -96,6 +173,8 @@ pub struct DaemonAuthManager {
     pub confirm: Arc<dyn AuthConfirmProvider>,
     pub known_hosts_path: PathBuf,
     pub force_auth_enable: Option<bool>,
+    pub connect_validation: Arc<dyn ConnectValidationProvider>,
+    pub notify: Option<Arc<dyn AuthNotifySink>>,
 }
 
 impl DaemonAuthManager {
@@ -109,33 +188,72 @@ impl DaemonAuthManager {
             confirm,
             known_hosts_path,
             force_auth_enable: None,
+            connect_validation: Arc::new(NoopConnectValidationProvider),
+            notify: None,
         }
     }
 
+    /// Installs the enterprise connect-validation provider.
+    pub fn with_connect_validation(mut self, provider: Arc<dyn ConnectValidationProvider>) -> Self {
+        self.connect_validation = provider;
+        self
+    }
+
+    /// Installs the sink used to publish `[E000002]` while the dialog awaits a decision.
+    pub fn with_notify_sink(mut self, sink: Arc<dyn AuthNotifySink>) -> Self {
+        self.notify = Some(sink);
+        self
+    }
+
+    pub fn connect_validation_status(&self) -> ConnectValidation {
+        self.connect_validation.status()
+    }
+
+    fn connect_validation_enabled(&self) -> bool {
+        self.connect_validation_status().requires_auth()
+    }
+
+    /// `HdcDaemon::GetAuthByPassValue` (`daemon.cpp:172-218`).
     pub fn is_auth_enabled(&self) -> bool {
         if let Some(forced) = self.force_auth_enable {
             return forced;
         }
-        let secure = self
-            .props
-            .get_prop("const.hdc.secure")
-            .unwrap_or_default();
+        if self.connect_validation_enabled() {
+            log::info!("connect validation enabled; authentication is required");
+            return true;
+        }
+        // A missing/unreadable secure parameter defaults to authentication on.
+        let Some(secure) = self.props.get_prop("const.hdc.secure") else {
+            return true;
+        };
         if secure.trim() != "1" {
             return false;
         }
-        let bypass = self
-            .props
-            .get_prop("persist.hdc.auth_bypass")
-            .unwrap_or_default();
-        bypass.trim() != "1"
+        let Some(oemmode) = self.props.get_prop("const.boot.oemmode") else {
+            return true;
+        };
+        if oemmode.trim() != "rd" {
+            return true;
+        }
+        match self.props.get_prop("persist.hdc.auth_bypass") {
+            None => true,
+            Some(v) => v.trim() != "1",
+        }
     }
 
     pub fn clear_known_hosts_if_cancelled(&self) {
         if !self.is_auth_enabled() {
             return;
         }
-        if self.props.get_prop("persist.hdc.daemon.auth_cancel").as_deref() == Some("true") {
-            let _ = self.props.set_prop("persist.hdc.daemon.auth_cancel", "false");
+        if self
+            .props
+            .get_prop("persist.hdc.daemon.auth_cancel")
+            .as_deref()
+            == Some("true")
+        {
+            let _ = self
+                .props
+                .set_prop("persist.hdc.daemon.auth_cancel", "false");
             if let Ok(f) = OpenOptions::new()
                 .create(true)
                 .truncate(true)
@@ -152,7 +270,10 @@ impl DaemonAuthManager {
             return false;
         };
         let norm = pubkey_pem.trim();
-        !norm.is_empty() && content.contains(norm)
+        // Upstream only accepts the canonical 625-byte RSA-3072 PEM blob
+        // (including its trailing newline, `daemon.cpp:499-542`).
+        const KEY_LENGTH: usize = 625;
+        !norm.is_empty() && pubkey_pem.len() == KEY_LENGTH && content.contains(norm)
     }
 
     pub fn append_known_host(&self, pubkey_pem: &str) {
@@ -164,7 +285,8 @@ impl DaemonAuthManager {
             .append(true)
             .open(&self.known_hosts_path)
         {
-            let _ = writeln!(f, "{}", pubkey_pem.trim());
+            // Upstream writes `key + "\n"` without normalizing the key.
+            let _ = writeln!(f, "{pubkey_pem}");
         }
     }
 
@@ -194,15 +316,32 @@ impl DaemonAuthManager {
 
         if !state.auth_enabled {
             state.auth_status = AuthType::Ok;
-            state.handshake_ok = true;
-            return AuthStepOutcome::Reply(self.build_auth_ok_frames(state, &mut hs, channel_id, "", DAEOMN_AUTH_SUCCESS));
+            return AuthStepOutcome::Reply(self.build_auth_ok_frames(
+                state,
+                &mut hs,
+                channel_id,
+                "",
+                DAEOMN_AUTH_SUCCESS,
+            ));
         }
 
         if hs.version.as_str() < "Ver: 3.0.0b" {
             let msg = "[E000001]:The sdk hdc.exe version is too low, please upgrade to the latest version.";
             state.auth_status = AuthType::Fail;
             state.auth_msg = msg.to_string();
-            return AuthStepOutcome::Reply(self.build_auth_failed_frames(state, &mut hs, channel_id, msg));
+            return AuthStepOutcome::Reply(
+                self.build_auth_failed_frames(state, &mut hs, channel_id, msg),
+            );
+        }
+
+        // `AuthRejectNotSupportConnValidation` (`daemon.cpp:875,1583`).
+        if self.connect_validation_enabled() && !state.peer_supports_conn_validation {
+            let msg = "[E000006]:The current computer has not obtained the permission to debug the control device.";
+            state.auth_status = AuthType::Fail;
+            state.auth_msg = msg.to_string();
+            return AuthStepOutcome::Reply(
+                self.build_auth_failed_frames(state, &mut hs, channel_id, msg),
+            );
         }
 
         if state.auth_status == AuthType::Ok {
@@ -211,7 +350,9 @@ impl DaemonAuthManager {
 
         match AuthType::try_from(hs.auth_type) {
             Ok(AuthType::None) => self.step_auth_init(state, &mut hs, channel_id),
-            Ok(AuthType::PublicKey) if state.auth_status == AuthType::None && !state.token_rsa.is_empty() => {
+            Ok(AuthType::PublicKey)
+                if state.auth_status == AuthType::None && !state.token_rsa.is_empty() =>
+            {
                 self.step_auth_pubkey(state, &mut hs, channel_id).await
             }
             Ok(AuthType::Signature) if state.auth_status == AuthType::PublicKey => {
@@ -240,6 +381,7 @@ impl DaemonAuthManager {
                 match f {
                     FEATURE_ENCRYPT_TCP => state.peer_supports_encrypt = true,
                     FEATURE_HEARTBEAT => state.peer_supports_heartbeat = true,
+                    FEATURE_CONN_VALIDATION => state.peer_supports_conn_validation = true,
                     _ => {}
                 }
             }
@@ -290,42 +432,123 @@ impl DaemonAuthManager {
         let Some((hostname, pubkey_pem)) = split_host_pubkey(&hs.buf) else {
             return AuthStepOutcome::Reject("get pubkey failed".to_string());
         };
-        let sanitized = sanitize_hostname(&hostname);
-        let _ = self.props.set_prop("persist.hdc.client.hostname", &sanitized);
-        let fp = pubkey_sha256_fingerprint(&pubkey_pem);
-        let _ = self.props.set_prop("persist.hdc.client.pubkey_sha256", &fp);
 
+        if self.connect_validation_enabled() {
+            // `HandConnectValidationPubkey`: no dialog / known-hosts, validate directly.
+            if !self.connect_validation.is_valid_pubkey(&pubkey_pem) {
+                let msg = "[E000010]:Auth failed, cannt login the device.";
+                self.notify(
+                    state,
+                    channel_id,
+                    MessageLevel::Info,
+                    "Please remove public key and private key, then try again",
+                );
+                state.auth_status = AuthType::Fail;
+                state.auth_msg = msg.to_string();
+                return AuthStepOutcome::Reply(
+                    self.build_auth_failed_frames(state, hs, channel_id, msg),
+                );
+            }
+            return self.send_auth_challenge(state, hs, channel_id, &pubkey_pem);
+        }
+
+        let sanitized = sanitize_hostname(&hostname);
         self.clear_known_hosts_if_cancelled();
         let allowed = if self.already_in_known_hosts(&pubkey_pem) {
             true
         } else {
+            // `PostUIConfirm`: clear the previous result, then publish the prompt
+            // parameters before showing the dialog.
+            if !self
+                .props
+                .set_prop("persist.hdc.daemon.auth_result", "auth_result_none")
+            {
+                return self.refuse_pubkey(state, hs, channel_id);
+            }
+            let fp = pubkey_sha256_fingerprint(&pubkey_pem);
+            if !self
+                .props
+                .set_prop("persist.hdc.client.hostname", &sanitized)
+                || !self.props.set_prop("persist.hdc.client.pubkey_sha256", &fp)
+            {
+                return self.refuse_pubkey(state, hs, channel_id);
+            }
+            // Upstream notifies the host on a detached thread *before* blocking in
+            // the confirmation dialog; do the same through the injected sink.
+            self.notify(
+                state,
+                channel_id,
+                MessageLevel::Fail,
+                "[E000002]:The device unauthorized.\r\n\
+                 This server's public key is not set.\r\n\
+                 Please check for a confirmation dialog on your device.\r\n\
+                 Otherwise try 'hdc kill' if that seems wrong.",
+            );
             match self.confirm.confirm(&sanitized, &pubkey_pem).await {
-                UserPermit::AllowOnce => true,
+                UserPermit::AllowOnce => {
+                    let _ = self
+                        .props
+                        .set_prop("persist.hdc.daemon.auth_result", "auth_result:1");
+                    true
+                }
                 UserPermit::AllowForever => {
+                    let _ = self
+                        .props
+                        .set_prop("persist.hdc.daemon.auth_result", "auth_result:2");
                     self.append_known_host(&pubkey_pem);
                     true
                 }
-                UserPermit::Refuse => false,
+                UserPermit::Refuse => {
+                    let _ = self
+                        .props
+                        .set_prop("persist.hdc.daemon.auth_result", "auth_result:0");
+                    false
+                }
             }
         };
 
         if !allowed {
-            let msg = "[E000003]:The device unauthorized.\r\n\
-                       The user denied the access for the device.\r\n\
-                       Please execute 'hdc kill' and redo your command,\r\n\
-                       then check for a confirmation dialog on your device.";
-            state.auth_status = AuthType::Fail;
-            state.auth_msg = msg.to_string();
-            return AuthStepOutcome::Reply(
-                self.build_auth_failed_frames(state, hs, channel_id, msg),
-            );
+            return self.refuse_pubkey(state, hs, channel_id);
         }
+        self.send_auth_challenge(state, hs, channel_id, &pubkey_pem)
+    }
 
+    fn notify(&self, state: &DaemonAuthState, channel_id: u32, level: MessageLevel, msg: &str) {
+        if let Some(ref sink) = state.notify {
+            sink.notify(channel_id, level, msg);
+        } else if let Some(ref sink) = self.notify {
+            sink.notify(channel_id, level, msg);
+        }
+    }
+
+    fn refuse_pubkey(
+        &self,
+        state: &mut DaemonAuthState,
+        hs: &mut SessionHandShake,
+        channel_id: u32,
+    ) -> AuthStepOutcome {
+        let msg = "[E000003]:The device unauthorized.\r\n\
+                   The user denied the access for the device.\r\n\
+                   Please execute 'hdc kill' and redo your command,\r\n\
+                   then check for a confirmation dialog on your device.";
+        state.auth_status = AuthType::Fail;
+        state.auth_msg = msg.to_string();
+        AuthStepOutcome::Reply(self.build_auth_failed_frames(state, hs, channel_id, msg))
+    }
+
+    /// `SendAuthMsg`: emit the PSK handshake for encrypted TCP, else the signature token.
+    fn send_auth_challenge(
+        &self,
+        state: &mut DaemonAuthState,
+        hs: &mut SessionHandShake,
+        channel_id: u32,
+        pubkey_pem: &str,
+    ) -> AuthStepOutcome {
         state.auth_status = AuthType::PublicKey;
-        state.peer_pubkey_pem = pubkey_pem.clone();
+        state.peer_pubkey_pem = pubkey_pem.to_string();
 
         if state.conn_type == ConnType::Tcp && state.peer_supports_encrypt {
-            let Ok(rsa_pub) = RsaPublicKey::from_public_key_pem(&pubkey_pem) else {
+            let Ok(rsa_pub) = RsaPublicKey::from_public_key_pem(pubkey_pem) else {
                 return AuthStepOutcome::Reject("parse host SPKI pubkey PEM failed".to_string());
             };
             let mut psk = [0u8; BUF_SIZE_PSK];
@@ -421,13 +644,8 @@ impl DaemonAuthManager {
             let finished_tls = state.pending_tls.take().unwrap();
             state.auth_status = AuthType::Ok;
             state.handshake_ok = true;
-            let encrypted_frames = self.build_auth_ok_frames(
-                state,
-                hs,
-                channel_id,
-                "",
-                DAEOMN_AUTH_SUCCESS,
-            );
+            let encrypted_frames =
+                self.build_auth_ok_frames(state, hs, channel_id, "", DAEOMN_AUTH_SUCCESS);
             return AuthStepOutcome::SendPlainThenEnableTls {
                 plain_frame: reply,
                 tls: Box::new(finished_tls),
@@ -439,7 +657,7 @@ impl DaemonAuthManager {
 
     fn build_auth_ok_frames(
         &self,
-        state: &DaemonAuthState,
+        state: &mut DaemonAuthState,
         hs: &mut SessionHandShake,
         channel_id: u32,
         msg: &str,
@@ -450,27 +668,41 @@ impl DaemonAuthManager {
             .clone()
             .or_else(|| self.props.get_prop("const.product.name"))
             .unwrap_or_else(get_hostname);
+        let connectstatus = self.connect_validation_enabled();
+        let feature_ok = !connectstatus || state.peer_supports_conn_validation;
         if hs.version.as_str() < "Ver: 3.0.0b" {
             hs.buf = if msg.is_empty() {
                 devname.into_bytes()
             } else {
                 msg.as_bytes().to_vec()
             };
+            if feature_ok {
+                state.handshake_ok = true;
+            }
         } else {
             let mut tlv = StringTlvMap::new();
             tlv.append(TAG_EMGMSG, msg);
             tlv.append(TAG_DEVNAME, &devname);
             tlv.append(TAG_DAEOMN_AUTHSTATUS, auth_status);
-            tlv.append(TAG_FEATURE_SHELL_OPT, STR_FEATURE_ENABLE);
-            tlv.append(
-                TAG_SUPPORT_FEATURE,
-                &format!("{FEATURE_HEARTBEAT},{FEATURE_ENCRYPT_TCP}"),
-            );
+            if feature_ok {
+                tlv.append(TAG_FEATURE_SHELL_OPT, STR_FEATURE_ENABLE);
+                let mut features = format!("{FEATURE_HEARTBEAT},{FEATURE_ENCRYPT_TCP}");
+                if connectstatus {
+                    features.push(',');
+                    features.push_str(FEATURE_CONN_VALIDATION);
+                }
+                tlv.append(TAG_SUPPORT_FEATURE, &features);
+                state.handshake_ok = true;
+            }
             hs.buf = tlv.encode();
         }
         hs.auth_type = AuthType::Ok as u8;
         hs.session_id = state.session_id;
-        hs.version = get_version();
+        // Upstream keeps the client-provided handshake version untouched
+        // (`daemon.cpp:1462-1494`); only fill it if the peer omitted it.
+        if hs.version.is_empty() {
+            hs.version = get_version();
+        }
 
         vec![
             SessionFrame {
@@ -493,14 +725,7 @@ impl DaemonAuthManager {
         channel_id: u32,
         msg: &str,
     ) -> Vec<SessionFrame> {
-        state.handshake_ok = true; // matches SendAuthOkMsg unauth visibility in `list targets`
-        let mut frames = self.build_auth_ok_frames(
-            state,
-            hs,
-            channel_id,
-            msg,
-            DAEOMN_UNAUTHORIZED,
-        );
+        let mut frames = self.build_auth_ok_frames(state, hs, channel_id, msg, DAEOMN_UNAUTHORIZED);
         frames.insert(
             1,
             SessionFrame {
@@ -514,7 +739,9 @@ impl DaemonAuthManager {
 }
 
 fn split_host_pubkey(buf: &[u8]) -> Option<(String, String)> {
-    let sep = buf.iter().position(|&b| b == HDC_HOST_DAEMON_BUF_SEPARATOR)?;
+    let sep = buf
+        .iter()
+        .position(|&b| b == HDC_HOST_DAEMON_BUF_SEPARATOR)?;
     let host = String::from_utf8_lossy(&buf[..sep]).into_owned();
     let pubkey = String::from_utf8_lossy(&buf[sep + 1..]).into_owned();
     if host.is_empty() || pubkey.is_empty() {
@@ -525,8 +752,7 @@ fn split_host_pubkey(buf: &[u8]) -> Option<(String, String)> {
 
 /// Sanitizes client hostname matching `SanitizeHostname` (`src/daemon/daemon.cpp:41-80`).
 pub fn sanitize_hostname(hostname: &str) -> String {
-    let replaced = hostname
-        .replace(['\u{0085}', '\u{2028}', '\u{2029}'], " ");
+    let replaced = hostname.replace(['\u{0085}', '\u{2028}', '\u{2029}'], " ");
     let mut out = String::with_capacity(replaced.len());
     for ch in replaced.chars() {
         if ch.is_control() {
@@ -551,6 +777,8 @@ pub fn sanitize_hostname(hostname: &str) -> String {
 mod tests {
     use super::*;
     use crate::providers::{MemoryPropertyStore, StaticAuthConfirm};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
 
     #[test]
     fn sanitize_hostname_caps_at_95_bytes_and_strips_controls() {
@@ -562,15 +790,255 @@ mod tests {
         assert!(!clean.contains('\u{2028}'));
     }
 
+    /// Property store that can represent genuinely missing parameters.
+    struct RemovableProps(Mutex<HashMap<String, String>>);
+
+    impl RemovableProps {
+        fn new() -> Self {
+            Self(Mutex::new(HashMap::new()))
+        }
+
+        fn set(&self, key: &str, value: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), value.to_string());
+        }
+    }
+
+    impl SystemPropertyProvider for RemovableProps {
+        fn get_prop(&self, key: &str) -> Option<String> {
+            self.0.lock().unwrap().get(key).cloned()
+        }
+
+        fn set_prop(&self, key: &str, value: &str) -> bool {
+            self.set(key, value);
+            true
+        }
+    }
+
+    struct FixedValidation {
+        status: ConnectValidation,
+        valid: bool,
+    }
+
+    impl ConnectValidationProvider for FixedValidation {
+        fn status(&self) -> ConnectValidation {
+            self.status
+        }
+
+        fn is_valid_pubkey(&self, _pubkey_pem: &str) -> bool {
+            self.valid
+        }
+    }
+
+    fn manager(props: Arc<dyn SystemPropertyProvider>) -> DaemonAuthManager {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Leak the directory for the test process lifetime so known_hosts stays valid.
+        let path = tmp.keep();
+        DaemonAuthManager::new(
+            props,
+            Arc::new(StaticAuthConfirm::new(UserPermit::AllowOnce)),
+            path.join("hdc_keys"),
+        )
+    }
+
     #[test]
-    fn known_hosts_append_and_lookup() {
+    fn is_auth_enabled_property_matrix_matches_upstream() {
+        let props = Arc::new(RemovableProps::new());
+        let mgr = manager(props.clone());
+
+        // Missing secure parameter => authentication required.
+        assert!(mgr.is_auth_enabled());
+
+        props.set("const.hdc.secure", "0");
+        assert!(!mgr.is_auth_enabled());
+
+        props.set("const.hdc.secure", "1");
+        // Missing oemmode => authentication required.
+        assert!(mgr.is_auth_enabled());
+
+        props.set("const.boot.oemmode", "user");
+        assert!(mgr.is_auth_enabled());
+
+        props.set("const.boot.oemmode", "rd");
+        // Missing bypass => authentication required.
+        assert!(mgr.is_auth_enabled());
+
+        props.set("persist.hdc.auth_bypass", "0");
+        assert!(mgr.is_auth_enabled());
+
+        props.set("persist.hdc.auth_bypass", "1");
+        assert!(!mgr.is_auth_enabled());
+
+        // Explicit test override wins over every property combination.
+        let mut forced = manager(props);
+        forced.force_auth_enable = Some(true);
+        assert!(forced.is_auth_enabled());
+        forced.force_auth_enable = Some(false);
+        assert!(!forced.is_auth_enabled());
+    }
+
+    #[test]
+    fn connect_validation_forces_auth_and_reports_feature() {
+        let props = Arc::new(MemoryPropertyStore::new());
+        let mut mgr = manager(props);
+        mgr.connect_validation = Arc::new(FixedValidation {
+            status: ConnectValidation::HdcDaemon,
+            valid: true,
+        });
+        assert!(mgr.is_auth_enabled());
+        assert_eq!(
+            mgr.connect_validation_status(),
+            ConnectValidation::HdcDaemon
+        );
+
+        let mut state = DaemonAuthState::new(0, ConnType::Tcp, true);
+        state.peer_supports_conn_validation = true;
+        let mut hs = SessionHandShake {
+            version: "Ver: 3.2.0g".to_string(),
+            ..Default::default()
+        };
+        mgr.build_auth_ok_frames(&mut state, &mut hs, 1, "", DAEOMN_AUTH_SUCCESS);
+        let tlv = StringTlvMap::decode(&hs.buf).unwrap();
+        assert_eq!(
+            tlv.get(TAG_SUPPORT_FEATURE),
+            Some("heartbeat,encrypt_tcp,conn_validation")
+        );
+        assert!(state.handshake_ok);
+    }
+
+    #[test]
+    fn auth_ok_preserves_client_handshake_version() {
+        let mgr = manager(Arc::new(MemoryPropertyStore::new()));
+        let mut state = DaemonAuthState::new(0, ConnType::Tcp, false);
+        let mut hs = SessionHandShake {
+            version: "Ver: 3.0.0b".to_string(),
+            ..Default::default()
+        };
+        let frames = mgr.build_auth_ok_frames(&mut state, &mut hs, 7, "", DAEOMN_AUTH_SUCCESS);
+        let decoded = SessionHandShake::decode_from(&frames[0].payload).unwrap();
+        assert_eq!(decoded.version, "Ver: 3.0.0b");
+
+        // Empty peer version is filled with the local version.
+        let mut empty = SessionHandShake::default();
+        mgr.build_auth_ok_frames(&mut state, &mut empty, 7, "", DAEOMN_AUTH_SUCCESS);
+        assert_eq!(empty.version, get_version());
+    }
+
+    #[test]
+    fn known_hosts_requires_canonical_625_byte_key() {
         let tmp = tempfile::TempDir::new().unwrap();
         let props = Arc::new(MemoryPropertyStore::new().with_secure(true));
         let confirm = Arc::new(StaticAuthConfirm::new(UserPermit::AllowForever));
         let mgr = DaemonAuthManager::new(props, confirm, tmp.path().join("hdc_keys"));
-        let pem = "-----BEGIN PUBLIC KEY-----\nMIIBIjAN\n-----END PUBLIC KEY-----\n";
-        assert!(!mgr.already_in_known_hosts(pem));
-        mgr.append_known_host(pem);
-        assert!(mgr.already_in_known_hosts(pem));
+        let key = "k".repeat(625);
+        assert!(!mgr.already_in_known_hosts(&key));
+        mgr.append_known_host(&key);
+        assert!(mgr.already_in_known_hosts(&key));
+        assert!(!mgr.already_in_known_hosts(&"k".repeat(624)));
+        assert!(!mgr.already_in_known_hosts(&"k".repeat(626)));
+    }
+
+    struct OrderNotify {
+        fired: Arc<Mutex<bool>>,
+        messages: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl AuthNotifySink for OrderNotify {
+        fn notify(&self, _channel_id: u32, _level: MessageLevel, msg: &str) {
+            *self.fired.lock().unwrap() = true;
+            self.messages.lock().unwrap().push(msg.to_string());
+        }
+    }
+
+    struct OrderConfirm {
+        notified: Arc<Mutex<bool>>,
+        saw_notify: Arc<Mutex<bool>>,
+    }
+
+    impl AuthConfirmProvider for OrderConfirm {
+        fn confirm<'a>(
+            &'a self,
+            _hostname: &'a str,
+            _pubkey_pem: &'a str,
+        ) -> crate::providers::BoxFuture<'a, UserPermit> {
+            let notified = Arc::clone(&self.notified);
+            let saw = Arc::clone(&self.saw_notify);
+            Box::pin(async move {
+                *saw.lock().unwrap() = *notified.lock().unwrap();
+                UserPermit::AllowOnce
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn e000002_is_emitted_before_awaiting_user_decision() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let props = Arc::new(MemoryPropertyStore::new().with_secure(true));
+        let fired = Arc::new(Mutex::new(false));
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let saw = Arc::new(Mutex::new(false));
+        let mgr = DaemonAuthManager::new(
+            props.clone(),
+            Arc::new(OrderConfirm {
+                notified: Arc::clone(&fired),
+                saw_notify: Arc::clone(&saw),
+            }),
+            tmp.path().join("hdc_keys"),
+        )
+        .with_notify_sink(Arc::new(OrderNotify {
+            fired: Arc::clone(&fired),
+            messages: Arc::clone(&messages),
+        }));
+
+        let fake_pubkey = "p".repeat(625);
+        let mut state = DaemonAuthState::new(0, ConnType::Tcp, true);
+        let mut hs = SessionHandShake {
+            version: "Ver: 3.2.0g".to_string(),
+            buf: format!("host\x0C{fake_pubkey}").into_bytes(),
+            ..Default::default()
+        };
+        let outcome = mgr.step_auth_pubkey(&mut state, &mut hs, 3).await;
+        assert!(matches!(outcome, AuthStepOutcome::Reply(_)));
+        assert!(*saw.lock().unwrap(), "notify must precede confirm");
+        let messages = messages.lock().unwrap();
+        assert!(messages[0].starts_with("[E000002]"), "{messages:?}");
+        assert_eq!(state.auth_status, AuthType::PublicKey);
+        assert_eq!(
+            props.get_prop("persist.hdc.daemon.auth_result").as_deref(),
+            Some("auth_result:1")
+        );
+        assert_eq!(
+            props.get_prop("persist.hdc.client.hostname").as_deref(),
+            Some("host")
+        );
+        assert!(props
+            .get_prop("persist.hdc.client.pubkey_sha256")
+            .is_some_and(|v| !v.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn connect_validation_rejects_invalid_pubkey_with_e000010() {
+        let mgr = manager(Arc::new(MemoryPropertyStore::new().with_secure(true)))
+            .with_connect_validation(Arc::new(FixedValidation {
+                status: ConnectValidation::HdcDaemon,
+                valid: false,
+            }));
+        let mut state = DaemonAuthState::new(0, ConnType::Tcp, true);
+        let mut hs = SessionHandShake {
+            version: "Ver: 3.2.0g".to_string(),
+            buf: b"host\x0Ckey".to_vec(),
+            ..Default::default()
+        };
+        let outcome = mgr.step_auth_pubkey(&mut state, &mut hs, 4).await;
+        let AuthStepOutcome::Reply(frames) = outcome else {
+            panic!("expected failure reply");
+        };
+        assert!(frames.iter().any(|f| {
+            f.command == HdcCommand::KernelEcho as u16
+                && String::from_utf8_lossy(&f.payload).contains("[E000010]")
+        }));
+        assert_eq!(state.auth_status, AuthType::Fail);
     }
 }

@@ -5,6 +5,72 @@ use std::io::Write;
 
 /// Upstream `STDIN_POLL_INTERVAL_BYTES` (`src/host/client.cpp`).
 pub const STDIN_POLL_INTERVAL_BYTES: usize = 40 * 1024;
+/// Ctrl-C / ETX byte forwarded verbatim; the daemon turns it into `SIGINT` for the pty's
+/// foreground process group (`shell.cpp:SpecialSignal`).
+pub const CTRL_C: u8 = 0x03;
+/// Ctrl-D / EOT byte; upstream forwards it to the pty like any other input.
+pub const CTRL_D: u8 = 0x04;
+/// Upstream warning when interactive mode is requested without a TTY (`client.cpp:963-966`).
+pub const NON_TTY_WARNING: &str = "[W] Not support stdio TTY mode";
+/// Both upstream clients ignore the child shell's exit status and exit 0
+/// (`client.cpp` `NotifyInstanceChannelFree`, host `main.cpp:610-667`).
+pub const SHELL_EXIT_STATUS_SUCCESS: i32 = 0;
+
+/// Interactive-vs-one-shot classification matching `HdcClient::SetShellInteractive`
+/// (`client.cpp:932-957`): `shell` and `shell -b <bundle>` (no command) are interactive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellMode {
+    Interactive,
+    OneShot,
+}
+
+pub fn classify_shell_command(command: &str) -> ShellMode {
+    let command = command.trim_end_matches('\0').trim();
+    if command == "shell" {
+        return ShellMode::Interactive;
+    }
+    let Some(rest) = command.strip_prefix("shell ") else {
+        return ShellMode::OneShot;
+    };
+    if !rest.starts_with('-') {
+        return ShellMode::OneShot;
+    }
+    let args = super::split_command_to_args(rest);
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-b" => {
+                i += 2; // option plus bundle name
+            }
+            _ => return ShellMode::OneShot,
+        }
+    }
+    ShellMode::Interactive
+}
+
+/// Returns the shell exit status forwarded to the process exit code. Upstream always uses 0,
+/// even for a failed child (`shell 'exit 5'` exits 0 in both implementations).
+pub fn propagate_shell_exit_status(_child_status: Option<i32>) -> i32 {
+    SHELL_EXIT_STATUS_SUCCESS
+}
+
+/// Input byte classification used by the stdin pump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellInput {
+    /// Ctrl-C: forward `0x03` untouched so the daemon can signal the foreground pgrp.
+    CtrlC,
+    /// Ctrl-D: forward as data; upstream does not close the channel locally.
+    CtrlD,
+    Other,
+}
+
+pub fn classify_shell_input(byte: u8) -> ShellInput {
+    match byte {
+        CTRL_C => ShellInput::CtrlC,
+        CTRL_D => ShellInput::CtrlD,
+        _ => ShellInput::Other,
+    }
+}
 
 /// RAII guard that puts Unix `STDIN_FILENO` into raw mode when attached to a TTY, and
 /// cleanly restores original `termios` flags when dropped.
@@ -74,7 +140,12 @@ impl InteractiveOutputPacer {
         }
     }
 
-    pub fn write_chunk<W, F>(&mut self, out: &mut W, data: &[u8], mut poll_stdin: F) -> std::io::Result<()>
+    pub fn write_chunk<W, F>(
+        &mut self,
+        out: &mut W,
+        data: &[u8],
+        mut poll_stdin: F,
+    ) -> std::io::Result<()>
     where
         W: Write,
         F: FnMut(),
@@ -113,5 +184,30 @@ mod tests {
             .unwrap();
         assert_eq!(out.len(), data.len());
         assert_eq!(polls, 2);
+    }
+
+    #[test]
+    fn shell_command_classification_matches_upstream() {
+        assert_eq!(classify_shell_command("shell"), ShellMode::Interactive);
+        assert_eq!(
+            classify_shell_command("shell -b com.x"),
+            ShellMode::Interactive
+        );
+        assert_eq!(classify_shell_command("shell -bcom.x"), ShellMode::OneShot);
+        assert_eq!(
+            classify_shell_command("shell -b com.x pwd"),
+            ShellMode::OneShot
+        );
+        assert_eq!(classify_shell_command("shell pwd"), ShellMode::OneShot);
+        assert_eq!(classify_shell_command("shell -- ls"), ShellMode::OneShot);
+    }
+
+    #[test]
+    fn ctrl_byte_classification_and_exit_status() {
+        assert_eq!(classify_shell_input(0x03), ShellInput::CtrlC);
+        assert_eq!(classify_shell_input(0x04), ShellInput::CtrlD);
+        assert_eq!(classify_shell_input(b'a'), ShellInput::Other);
+        assert_eq!(propagate_shell_exit_status(Some(5)), 0);
+        assert_eq!(propagate_shell_exit_status(None), 0);
     }
 }

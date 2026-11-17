@@ -150,7 +150,7 @@ A four-crate workspace following a clean protocol / host-engine / daemon / CLI s
 | Crate | Purpose |
 | --- | --- |
 | [`hdc-proto`](crates/hdc-proto) | Pure wire types, enums (`HdcCommand`, `AuthType`, `ConnType`), 10-byte `PayloadHead` framing, 64-byte `TransferPayload` prefixes, `SerialStruct` TLV codec (`SessionHandShake`, `PayloadProtect`, `TransferConfig`), TLS-PSK identity/wire records, `ChannelHandShake`, `JsMsgHeader`, `CredentialMessage`, and pure-Rust LZ4 chunk compression. |
-| [`hdc-core`](crates/hdc-core) | Host session engine, RSA-3072 PKCS#8/PSS-SHA512 authentication, pure-Rust TLS 1.3 PSK (`TLS_PSK_WITH_AES_128_GCM_SHA256`) engine, TCP/USB (`nusb` + `MockUsbTransport`)/UART transports, host task state machines (`TransferTask`, `AppTask`, `ForwardTask`, `ShellTask`, `UpdaterTask`), `HdcServer`, `HdcChannelClient`, and public `HdcClient` / `DirectSession` SDK. |
+| [`hdc-core`](crates/hdc-core) | Host session engine, RSA-3072 PKCS#8/PSS-SHA512 authentication, pure-Rust TLS 1.3 PSK (`TLS_PSK_WITH_AES_128_GCM_SHA256`) engine, TCP/USB (`nusb` + `MockUsbTransport`)/UART transports, host task state machines (`TransferTask`, `AppTask`, `ForwardTask`, `ShellTask`, `BugreportTask`, `UpdaterTask`), `HdcServer`, `HdcChannelClient`, and public `HdcClient` / `DirectSession` SDK. |
 | [`hdc-daemon`](crates/hdc-daemon) | Async device daemon (`HdcDaemon`), pluggable platform providers (`SystemPropertyProvider`, `AuthConfirmProvider`, `BmExecutor`, `FlashBackend`), daemon auth state machine, PTY shell execution, `JdwpRegistry` (`SCM_RIGHTS` FD passing), TCP/USB-FFS/UART/Bridge listeners, and auxiliary tools (`CredentialServer`, `JdwpProcessRegistrar`, `UserPermitClient`, `SudoEnvSanitizer`). |
 | [`hdc-cli`](crates/hdc-cli) | Command-line frontend (`hdc`, `hdc-rs`) with two-phase option/command splitting, `.HDCServer.pid`/`.HDCServer.info` locking & `[E002116]` conflict inspection, subserver lifecycle, plus the standalone `hdcd` daemon binary. |
 
@@ -161,7 +161,13 @@ A four-crate workspace following a clean protocol / host-engine / daemon / CLI s
 - `OHOS_HDC_HEARTBEAT` — Set to `1` to disable session heartbeats
 - `OHOS_HDC_LOG_LEVEL` — Log verbosity (`0..=6`)
 - `OHOS_HDC_CMD_RECORD` — Set to `1` to record server commands to timestamped logs in temp dir
-- `OHOS_HDC_LOG_LIMIT` — File count threshold for log rotation cleanup (default `300`)
+- `OHOS_HDC_LOG_LIMIT` — File count threshold for log rotation cleanup (default `30`)
+
+## Parity with upstream
+
+See [docs/PARITY.md](docs/PARITY.md) for the reference versions, verification
+method, byte-level/cross-binary test coverage, and the small set of documented
+platform deviations.
 
 ## License
 

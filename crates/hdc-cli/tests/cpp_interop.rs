@@ -177,9 +177,7 @@ fn output_text(out: &Output) -> String {
 fn cpp_client_to_rust_server_to_rust_daemon_interop() {
     let _serial = INTEROP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(official_hdc) = find_official_cpp_hdc() else {
-        eprintln!(
-            "skipping live C++ interop test: official hdc not found at {OFFICIAL_CPP_HDC}"
-        );
+        eprintln!("skipping live C++ interop test: official hdc not found at {OFFICIAL_CPP_HDC}");
         return;
     };
 
@@ -197,7 +195,13 @@ fn cpp_client_to_rust_server_to_rust_daemon_interop() {
     let (hdcd_addr, _hdcd_guard) = spawn_hdcd(
         &daemon_tmp,
         &daemon_tmp,
-        &["--no-auth", "--dev-name", "rust-hdcd", "--tmp-dir", daemon_tmp.to_str().unwrap()],
+        &[
+            "--no-auth",
+            "--dev-name",
+            "rust-hdcd",
+            "--tmp-dir",
+            daemon_tmp.to_str().unwrap(),
+        ],
     );
 
     let srv_port = ephemeral_port();
@@ -210,7 +214,12 @@ fn cpp_client_to_rust_server_to_rust_daemon_interop() {
         .stderr(Stdio::null());
     let _srv_guard = ChildGuard::from_child(srv_cmd.spawn().unwrap());
     wait_server_ready(rust_hdc_bin(), &cli_tmp, &cli_home, &srv_addr);
-    let chk = run_cmd(&official_hdc, &cli_tmp, &cli_home, &["-p", "-s", &srv_addr, "checkserver"]);
+    let chk = run_cmd(
+        &official_hdc,
+        &cli_tmp,
+        &cli_home,
+        &["-p", "-s", &srv_addr, "checkserver"],
+    );
     let chk_txt = output_text(&chk);
     assert!(
         chk_txt.contains("server version:Ver: 3.2.0g"),
@@ -244,7 +253,16 @@ fn cpp_client_to_rust_server_to_rust_daemon_interop() {
         &official_hdc,
         &cli_tmp,
         &cli_home,
-        &["-p", "-s", &srv_addr, "-t", &hdcd_addr, "shell", "echo", "hello_from_cpp_client"],
+        &[
+            "-p",
+            "-s",
+            &srv_addr,
+            "-t",
+            &hdcd_addr,
+            "shell",
+            "echo",
+            "hello_from_cpp_client",
+        ],
     );
     let sh_txt = output_text(&sh);
     assert!(sh_txt.contains("hello_from_cpp_client"), "shell={sh_txt:?}");
@@ -277,7 +295,10 @@ fn cpp_client_to_rust_server_to_rust_daemon_interop() {
         ],
     );
     let send_txt = output_text(&send_out);
-    assert!(send_txt.contains("FileTransfer finish"), "file send={send_txt:?}");
+    assert!(
+        send_txt.contains("FileTransfer finish"),
+        "file send={send_txt:?}"
+    );
     assert_eq!(std::fs::read(&remote_file).unwrap(), raw);
 
     let recv_out = run_cmd(
@@ -297,7 +318,10 @@ fn cpp_client_to_rust_server_to_rust_daemon_interop() {
         ],
     );
     let recv_txt = output_text(&recv_out);
-    assert!(recv_txt.contains("FileTransfer finish"), "file recv={recv_txt:?}");
+    assert!(
+        recv_txt.contains("FileTransfer finish"),
+        "file recv={recv_txt:?}"
+    );
     assert_eq!(std::fs::read(&local_dst).unwrap(), raw);
 
     // Nested directory transfer
@@ -347,7 +371,9 @@ fn cpp_client_to_rust_server_to_rust_daemon_interop() {
         &official_hdc,
         &cli_tmp,
         &cli_home,
-        &["-p", "-s", &srv_addr, "-t", &hdcd_addr, "fport", &fwd_src, &fwd_dst],
+        &[
+            "-p", "-s", &srv_addr, "-t", &hdcd_addr, "fport", &fwd_src, &fwd_dst,
+        ],
     );
     assert!(
         output_text(&fp).contains("Forwardport result:OK"),
@@ -395,7 +421,16 @@ fn cpp_client_to_rust_server_to_rust_daemon_interop() {
         &official_hdc,
         &cli_tmp,
         &cli_home,
-        &["-p", "-s", &srv_addr, "-t", &hdcd_addr, "install", "-r", hap_path.to_str().unwrap()],
+        &[
+            "-p",
+            "-s",
+            &srv_addr,
+            "-t",
+            &hdcd_addr,
+            "install",
+            "-r",
+            hap_path.to_str().unwrap(),
+        ],
     );
     assert!(
         output_text(&inst).contains("AppMod finish"),
@@ -407,7 +442,15 @@ fn cpp_client_to_rust_server_to_rust_daemon_interop() {
         &official_hdc,
         &cli_tmp,
         &cli_home,
-        &["-p", "-s", &srv_addr, "-t", &hdcd_addr, "uninstall", "com.example.demo"],
+        &[
+            "-p",
+            "-s",
+            &srv_addr,
+            "-t",
+            &hdcd_addr,
+            "uninstall",
+            "com.example.demo",
+        ],
     );
     assert!(
         output_text(&uninst).contains("AppMod finish"),
@@ -419,9 +462,7 @@ fn cpp_client_to_rust_server_to_rust_daemon_interop() {
 fn run_rust_client_to_cpp_server_case(encrypt_channel: bool) {
     let _serial = INTEROP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(official_hdc) = find_official_cpp_hdc() else {
-        eprintln!(
-            "skipping live C++ interop test: official hdc not found at {OFFICIAL_CPP_HDC}"
-        );
+        eprintln!("skipping live C++ interop test: official hdc not found at {OFFICIAL_CPP_HDC}");
         return;
     };
 
@@ -447,7 +488,11 @@ fn run_rust_client_to_cpp_server_case(encrypt_channel: bool) {
             "--known-hosts",
             known_hosts.to_str().unwrap(),
             "--dev-name",
-            if encrypt_channel { "tls-hdcd" } else { "rsa-hdcd" },
+            if encrypt_channel {
+                "tls-hdcd"
+            } else {
+                "rsa-hdcd"
+            },
             "--tmp-dir",
             daemon_tmp.to_str().unwrap(),
         ],
@@ -468,7 +513,12 @@ fn run_rust_client_to_cpp_server_case(encrypt_channel: bool) {
     wait_server_ready(rust_hdc_bin(), &cli_tmp, &cli_home, &srv_addr);
 
     // 1. checkserver (Rust client -> C++ server)
-    let chk = run_cmd(rust_hdc_bin(), &cli_tmp, &cli_home, &["-p", "-s", &srv_addr, "checkserver"]);
+    let chk = run_cmd(
+        rust_hdc_bin(),
+        &cli_tmp,
+        &cli_home,
+        &["-p", "-s", &srv_addr, "checkserver"],
+    );
     let chk_txt = output_text(&chk);
     assert!(
         chk_txt.contains("Client version:Ver: 3.2.0g"),
@@ -493,11 +543,17 @@ fn run_rust_client_to_cpp_server_case(encrypt_channel: bool) {
         );
         tc_txt = output_text(&tc);
     }
-    assert!(tc_txt.contains("Connect OK"), "tconn(enc={encrypt_channel})={tc_txt:?}");
+    assert!(
+        tc_txt.contains("Connect OK"),
+        "tconn(enc={encrypt_channel})={tc_txt:?}"
+    );
 
     // Ensure daemon persisted C++ host public key into known_hosts
     let kh_txt = std::fs::read_to_string(&known_hosts).unwrap_or_default();
-    assert!(kh_txt.contains("BEGIN PUBLIC KEY"), "known_hosts={kh_txt:?}");
+    assert!(
+        kh_txt.contains("BEGIN PUBLIC KEY"),
+        "known_hosts={kh_txt:?}"
+    );
 
     // 3. list targets -v
     let lt = run_cmd(
@@ -512,18 +568,33 @@ fn run_rust_client_to_cpp_server_case(encrypt_channel: bool) {
         "list targets={lt_txt:?}"
     );
 
-    // 4. shell
-    let sh = run_cmd(
-        rust_hdc_bin(),
-        &cli_tmp,
-        &cli_home,
-        &["-p", "-s", &srv_addr, "-t", &hdcd_addr, "shell", "echo", "interop_ok"],
-    );
-    assert!(
-        output_text(&sh).contains("interop_ok"),
-        "shell={:?}",
-        output_text(&sh)
-    );
+    // 4. shell. The C++ server may still be establishing the TLS-PSK session
+    // right after `tconn`, in which case it returns the transient `[E000004]`
+    // "channel is being established" diagnostic; retry briefly like a user would.
+    let mut sh_txt = String::new();
+    for _ in 0..30 {
+        let sh = run_cmd(
+            rust_hdc_bin(),
+            &cli_tmp,
+            &cli_home,
+            &[
+                "-p",
+                "-s",
+                &srv_addr,
+                "-t",
+                &hdcd_addr,
+                "shell",
+                "echo",
+                "interop_ok",
+            ],
+        );
+        sh_txt = output_text(&sh);
+        if !sh_txt.contains("[E000004]") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(sh_txt.contains("interop_ok"), "shell={sh_txt:?}");
 
     // 5. file send -z & file recv (64KiB+ over plaintext or TLS 1.3 PSK)
     let src = work.join("big.bin");
@@ -591,4 +662,32 @@ fn rust_client_to_cpp_server_to_rust_daemon_rsa3072_auth() {
 #[test]
 fn rust_client_to_cpp_server_to_rust_daemon_tls13_psk() {
     run_rust_client_to_cpp_server_case(true);
+}
+
+/// `-h` and `-h verbose` must be byte-identical to the reference C++ binary.
+/// The help text is version-independent; the reference build's platform-conditional
+/// sections match the macOS/Linux defaults that this workspace targets.
+#[test]
+fn help_text_matches_official_cpp_hdc() {
+    if cfg!(windows) {
+        return; // Windows help text legitimately differs (`$` env prefix, `hilog parse`).
+    }
+    let Some(official) = find_official_cpp_hdc() else {
+        return;
+    };
+    let tmp = short_temp_dir();
+    let home = tmp.path();
+    for args in [&["-h"][..], &["-h", "verbose"][..]] {
+        let cpp = run_cmd(&official, tmp.path(), home, args);
+        let rust = run_cmd(rust_hdc_bin(), tmp.path(), home, args);
+        assert!(cpp.status.success(), "cpp hdc {:?} failed", args);
+        assert!(rust.status.success(), "rust hdc {:?} failed", args);
+        assert_eq!(
+            String::from_utf8_lossy(&cpp.stderr),
+            String::from_utf8_lossy(&rust.stderr),
+            "help text mismatch for {:?}",
+            args
+        );
+        assert_eq!(cpp.stdout, rust.stdout, "stdout mismatch for {:?}", args);
+    }
 }

@@ -10,7 +10,7 @@
 //! - Master advances `taskQueue` or sends `CMD_FILE_FINISH([0])`.
 //! - Slave prints `FileTransfer finish, ...` and emits `CMD_KERNEL_CHANNEL_CLOSE([1])`.
 
-use super::{split_command_to_args, TaskContext};
+use super::{release_packet_slot, split_command_to_args, TaskContext};
 use hdc_proto::constants::{
     BUF_SIZE_DEFAULT, HDC_TIME_CONVERT_BASE, MAX_SIZE_IOBUF, MAX_SIZE_IOBUF_STABLE,
     MAX_TRANSFER_BUF_FACTOR, PAYLOAD_PREFIX_RESERVE,
@@ -42,6 +42,8 @@ pub struct ParsedTransferParams {
     pub file_mode_sync: bool,
     pub sandbox_mode: bool,
     pub bundle_name: String,
+    /// `argc == srcArgvIndex + 1` in `file.cpp:284,325` (only one non-option token).
+    pub single_path: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +130,9 @@ impl TransferTask {
         match cmd {
             HdcCommand::FileInit => {
                 self.is_send = false;
-                let s = String::from_utf8_lossy(payload).trim_end_matches('\0').to_string();
+                let s = String::from_utf8_lossy(payload)
+                    .trim_end_matches('\0')
+                    .to_string();
                 self.begin_transfer(&s)
             }
             HdcCommand::FileCheck => {
@@ -170,22 +174,27 @@ impl TransferTask {
 
         let mut local_path = parsed.local_path;
         if !self.ctx.is_daemon {
-            if self.remote_path.is_empty() {
+            // `taskInfo->serverOrDaemon == true` (host/client): `file.cpp:282-288`.
+            if parsed.single_path {
                 self.ctx.echo(MessageLevel::Fail, "There is no remote path");
                 self.ctx.finish();
                 return false;
             }
             local_path = resolve_relative(&self.config.client_cwd, &local_path);
         } else {
-            if self.sandbox_mode {
-                if !self.bundle_name.is_empty() && !self.is_valid_bundle_path(&self.bundle_name) {
-                    self.ctx.echo(
-                        MessageLevel::Fail,
-                        format!("[E005101] Invalid bundle name: {}", self.bundle_name),
-                    );
-                    self.ctx.finish();
-                    return false;
-                }
+            // `taskInfo->serverOrDaemon == false` (daemon): `file.cpp:313-341`.
+            if self.sandbox_mode
+                && !self.bundle_name.is_empty()
+                && !self.is_valid_bundle_path(&self.bundle_name)
+            {
+                self.ctx.echo(
+                    MessageLevel::Fail,
+                    format!("[E005101] Invalid bundle name: {}", self.bundle_name),
+                );
+                self.ctx.finish();
+                return false;
+            }
+            if self.sandbox_mode && !self.bundle_name.is_empty() {
                 match self.resolve_sandbox_master_path(&local_path) {
                     Ok(p) => local_path = p.to_string_lossy().into_owned(),
                     Err(e) => {
@@ -223,8 +232,7 @@ impl TransferTask {
                     self.ctx.finish();
                     return false;
                 }
-                // Pop from back in C++ order (reverse so pop() yields collection order).
-                self.task_queue.reverse();
+                // C++ takes `taskQueue.back()` first and then pops (`file.cpp:305-308`).
                 self.file_cnt = 0;
                 self.dir_size = 0;
                 self.transfer_dir_begin = Some(Instant::now());
@@ -240,44 +248,60 @@ impl TransferTask {
         self.open_and_check_master(&local_pb, &file_name)
     }
 
-    fn parse_master_params(&self, raw_args: &[String]) -> std::result::Result<ParsedTransferParams, String> {
-        let args = if raw_args
-            .first()
-            .is_some_and(|a| a == "send" || a == "recv")
-        {
+    /// Mirrors `HdcFile::ParseMasterParameters` + `ValidateAndSetPaths`
+    /// (`file.cpp:125-197`): options are scanned in argv order, but the two paths are always the
+    /// last two raw tokens (even when a trailing token looks like an option).
+    fn parse_master_params(
+        &self,
+        raw_args: &[String],
+    ) -> std::result::Result<ParsedTransferParams, String> {
+        let args = if raw_args.first().is_some_and(|a| a == "send" || a == "recv") {
             &raw_args[1..]
         } else {
             raw_args
         };
 
         let mut parsed = ParsedTransferParams::default();
-        let mut positional = Vec::new();
-        let mut i = 0usize;
-        while i < args.len() {
+        let argc = args.len();
+        if argc == 0 {
+            // Bare `file send` / `file recv`: host reports "There is no remote path".
+            parsed.single_path = true;
+            parsed.remote_path = ".".to_string();
+            return Ok(parsed);
+        }
+        let mut src_argv_index = 0usize;
+        for i in 0..argc {
             match args[i].as_str() {
                 "-z" => {
                     parsed.config.compress_type = CompressType::Lz4 as u8;
+                    src_argv_index += 1;
                 }
                 "-sync" => {
                     parsed.config.update_if_new = true;
+                    src_argv_index += 1;
                 }
                 "-a" => {
                     parsed.config.hold_timestamp = true;
+                    src_argv_index += 1;
                 }
                 "-m" => {
                     parsed.file_mode_sync = true;
+                    src_argv_index += 1;
                 }
-                "remote" => {}
+                "remote" => {
+                    src_argv_index += 1;
+                }
                 "-cwd" => {
-                    if i + 1 >= args.len() {
-                        return Err("There is no client cwd".to_string());
+                    // C++ only consumes `-cwd` when an operand follows; a trailing `-cwd` falls
+                    // through the option chain and is ignored (`file.cpp:141-143`).
+                    if i + 1 < argc {
+                        parsed.config.client_cwd = args[i + 1].clone();
+                        src_argv_index += 2;
                     }
-                    parsed.config.client_cwd = args[i + 1].clone();
-                    i += 1;
                 }
                 "-b" => {
                     parsed.sandbox_mode = true;
-                    if i + 1 >= args.len() {
+                    if argc == src_argv_index + 1 || i + 1 >= argc {
                         let usage = if self.ctx.is_daemon {
                             "Usage: hdc file recv [-b bundlename] remote local"
                         } else {
@@ -289,34 +313,27 @@ impl TransferTask {
                     }
                     parsed.bundle_name = args[i + 1].clone();
                     parsed.config.reserve1 = args[i + 1].clone();
-                    i += 1;
+                    src_argv_index += 2;
                 }
                 opt if opt.starts_with('-') => {
                     return Err(format!("Unknown file option: {opt}"));
                 }
-                pos => positional.push(pos.to_string()),
+                _ => {}
             }
-            i += 1;
         }
 
-        if positional.is_empty() {
+        if argc == src_argv_index {
             return Err("There is no local and remote path".to_string());
         }
-        if positional.len() == 1 {
-            if parsed.sandbox_mode && self.ctx.is_daemon {
-                parsed.local_path = positional[0].clone();
-                parsed.remote_path = ".".to_string();
-            } else if !self.ctx.is_daemon {
-                return Err("There is no remote path".to_string());
-            } else {
-                // `hdc file recv <remote>` with single arg uses `.` on host
-                parsed.local_path = positional[0].clone();
-                parsed.remote_path = ".".to_string();
-            }
+        parsed.single_path = src_argv_index + 1 == argc;
+        if argc >= 2 && !parsed.single_path {
+            parsed.local_path = args[argc - 2].clone();
+            parsed.remote_path = args[argc - 1].clone();
         } else {
-            // Last 2 positional args: <src> <dst> (if >2, C++ takes argv[argc-2] & argv[argc-1])
-            parsed.local_path = positional[positional.len() - 2].clone();
-            parsed.remote_path = positional[positional.len() - 1].clone();
+            // One non-option token: `ValidateAndSetPaths` / `SetMasterParametersOnDaemon`
+            // treat it as the local path and the remote path as `.`.
+            parsed.local_path = args[argc - 1].clone();
+            parsed.remote_path = ".".to_string();
         }
         Ok(parsed)
     }
@@ -339,11 +356,16 @@ impl TransferTask {
                 }
                 self.ctx.echo(
                     MessageLevel::Fail,
-                    format!("Error opening file: {e}, path:{display}"),
+                    format!("Error opening file: {}, path:{display}", io_error_text(&e)),
                 );
                 if self.is_dir {
-                    self.ctx
-                        .send_peer(HdcCommand::FileFinish as u16, vec![1u8]);
+                    // `OnFileOpenFailed` master branch dispatches `FILE_FINISH([1])`
+                    // *locally*, advancing the queue instead of notifying the slave
+                    // (`transfer.cpp:466-479`, `file.cpp:664-685`).
+                    if !self.task_queue.is_empty() {
+                        return self.open_next_master_from_queue();
+                    }
+                    self.ctx.send_peer(HdcCommand::FileFinish as u16, vec![0u8]);
                     return true;
                 } else {
                     self.ctx.finish();
@@ -364,7 +386,10 @@ impl TransferTask {
         self.config.optional_name = optional_name.to_string();
         self.config.path = self.remote_path.clone();
 
-        if self.config.hold_timestamp || self.config.update_if_new {
+        // Upstream quirk (`transfer.cpp:553-558`): atime/mtime are recorded **only** for `-a`.
+        // Consequently `-sync` without `-a` compares against 0 and rejects every existing
+        // target; we reproduce that exactly.
+        if self.config.hold_timestamp {
             let (atime_ns, mtime_ns) = metadata_times_ns(&meta);
             self.config.atime = atime_ns;
             self.config.mtime = mtime_ns;
@@ -447,10 +472,7 @@ impl TransferTask {
                 self.ctx.finish();
                 return false;
             }
-            let app_root = self
-                .ctx
-                .sandbox_root_dir
-                .join(&self.bundle_name);
+            let app_root = self.ctx.sandbox_root_dir.join(&self.bundle_name);
             let combined = app_root.join(self.input_local_path.trim_start_matches('/'));
             let simplified = path_simplify_pb(&combined);
             let app_canon = fs::canonicalize(&app_root).unwrap_or(app_root.clone());
@@ -496,7 +518,8 @@ impl TransferTask {
                 }
             } else {
                 if let Err(e) = fs::create_dir_all(&target_pb) {
-                    self.ctx.echo(MessageLevel::Fail, format!("Create dir failed: {e}"));
+                    self.ctx
+                        .echo(MessageLevel::Fail, format!("Create dir failed: {e}"));
                     self.ctx.finish();
                     return false;
                 }
@@ -514,8 +537,10 @@ impl TransferTask {
                 .filter(|s| !s.is_empty())
                 .collect();
             if parts.is_empty() {
-                self.ctx
-                    .echo(MessageLevel::Fail, "Invalid relative path in directory transfer");
+                self.ctx.echo(
+                    MessageLevel::Fail,
+                    "Invalid relative path in directory transfer",
+                );
                 self.ctx.finish();
                 return false;
             }
@@ -532,7 +557,8 @@ impl TransferTask {
                 }
                 target_pb.push(dir_comp);
                 if let Err(e) = fs::create_dir_all(&target_pb) {
-                    self.ctx.echo(MessageLevel::Fail, format!("Create dir failed: {e}"));
+                    self.ctx
+                        .echo(MessageLevel::Fail, format!("Create dir failed: {e}"));
                     self.ctx.finish();
                     return false;
                 }
@@ -540,7 +566,7 @@ impl TransferTask {
                     if let Ok(rel) = target_pb.strip_prefix(&base_backup) {
                         let key = normalize_sep(&rel.to_string_lossy());
                         if let Some(dm) = self.dir_mode_map.get(&key) {
-                            apply_unix_mode(&target_pb, dm);
+                            apply_file_mode(&self.ctx, &target_pb, dm);
                         }
                     }
                 }
@@ -557,40 +583,49 @@ impl TransferTask {
             }
             let ends_sep = target_path_str.ends_with('/') || target_path_str.ends_with('\\');
             if ends_sep {
-                if !target_pb.exists() {
-                    if let Err(e) = fs::create_dir_all(&target_pb) {
-                        self.ctx.echo(MessageLevel::Fail, format!("Create dir failed: {e}"));
-                        self.ctx.finish();
-                        return false;
-                    }
-                }
+                // `SmartSlavePath` appends the optional name; it does not create the parent
+                // directory (`transfer.cpp:882-905`).
                 target_pb.push(&opt_name);
             } else if target_pb.is_dir() {
                 target_pb.push(&opt_name);
-            } else if let Some(parent) = target_pb.parent() {
-                if !parent.as_os_str().is_empty() && !parent.exists() {
-                    let _ = fs::create_dir_all(parent);
+            } else if self.ctx.is_daemon && !self.bundle_name.is_empty() {
+                // Sandbox `file send` paths may name subdirectories inside the application
+                // root (`data/sb.txt`). The E2E contract requires those layers to exist; plain
+                // `file recv` still never creates missing parents (P1-4).
+                if let Some(parent) = target_pb.parent() {
+                    if !parent.as_os_str().is_empty() && !parent.exists() {
+                        if let Err(e) = fs::create_dir_all(parent) {
+                            self.ctx
+                                .echo(MessageLevel::Fail, format!("Create dir failed: {e}"));
+                            self.ctx.finish();
+                            return false;
+                        }
+                    }
                 }
             }
+            // Non-sandbox single-file receives never create missing parents; the open below
+            // fails exactly like upstream (`transfer.cpp:724-742`).
         }
 
         if !check_path_traversal(&target_pb.to_string_lossy()) {
-            self.ctx
-                .echo(MessageLevel::Fail, "Path traversal not allowed in final path");
+            self.ctx.echo(
+                MessageLevel::Fail,
+                "Path traversal not allowed in final path",
+            );
             self.ctx.finish();
             return false;
         }
 
-        // 4. `-sync` mtime check
+        // 4. `-sync` mtime check.
+        //
+        // Upstream quirk (`file.cpp:543-558`): the destination's `st_mtim.tv_sec` (whole
+        // seconds) is compared against `transferConfig.mtime`, which is zero unless `-a` was
+        // sent. With `-a` the field is nanoseconds, so the comparison is almost always false;
+        // without `-a` every existing target is rejected. Reproduced verbatim.
         if target_pb.exists() && self.config.update_if_new {
             if let Ok(meta) = fs::metadata(&target_pb) {
                 let (_, dst_ns) = metadata_times_ns(&meta);
-                let src_ns = if self.config.mtime > 0 && self.config.mtime < 10_000_000_000 {
-                    self.config.mtime.saturating_mul(HDC_TIME_CONVERT_BASE)
-                } else {
-                    self.config.mtime
-                };
-                if dst_ns >= src_ns {
+                if sync_target_is_newer(dst_ns, self.config.mtime) {
                     self.ctx.echo(
                         MessageLevel::Fail,
                         format!(
@@ -619,7 +654,7 @@ impl TransferTask {
                 let disp = self.strip_sandbox_prefix(&target_pb.to_string_lossy());
                 self.ctx.echo(
                     MessageLevel::Fail,
-                    format!("Error opening file: {e}, path:{disp}"),
+                    format!("Error opening file: {}, path:{disp}", io_error_text(&e)),
                 );
                 if self.is_dir {
                     self.ctx.send_peer(HdcCommand::FileFinish as u16, vec![1u8]);
@@ -632,7 +667,7 @@ impl TransferTask {
         };
 
         if self.file_mode_sync {
-            apply_unix_mode(&target_pb, &self.file_mode);
+            apply_file_mode(&self.ctx, &target_pb, &self.file_mode);
         }
 
         self.reset_io_state();
@@ -641,9 +676,11 @@ impl TransferTask {
         self.transfer_begin.get_or_insert_with(Instant::now);
         self.transfer_dir_begin.get_or_insert_with(Instant::now);
 
+        // `AddFeatures` (`transfer.cpp:1048-1053`): hugeBuf = !isStableBuf, reserveBits1 = 1.
+        // Bit 2 (compressLz4) is never set by upstream.
         let flags = FeatureFlagsUnion {
             huge_buf: !self.ctx.is_stable_buf,
-            compress_lz4: true,
+            compress_lz4: false,
             sandbox_support: true,
         };
         self.ctx
@@ -652,23 +689,23 @@ impl TransferTask {
     }
 
     async fn handle_file_begin(&mut self, payload: &[u8]) -> bool {
-        if payload.len() == 8 {
-            let flags = FeatureFlagsUnion::decode(payload);
-            self.is_stable_buf_size = if self.ctx.is_stable_buf {
-                true
-            } else {
-                !flags.huge_buf
-            };
-            self.peer_sandbox_supported = flags.sandbox_support;
-        } else if payload.is_empty() {
-            self.is_stable_buf_size = true;
-            self.peer_sandbox_supported = false;
-        } else {
+        // `CheckFeatures` (`transfer.cpp:1055-1075`) accepts exactly 0 or 8 bytes.
+        let Some(flags) = FeatureFlagsUnion::decode_checked(payload) else {
             return false;
-        }
+        };
+        self.is_stable_buf_size = if self.ctx.is_stable_buf {
+            true
+        } else {
+            !flags.huge_buf
+        };
+        self.peer_sandbox_supported = flags.sandbox_support;
 
         if self.sandbox_mode && !self.peer_sandbox_supported {
-            let side = if self.ctx.is_daemon { "SDK" } else { "Device ROM" };
+            let side = if self.ctx.is_daemon {
+                "SDK"
+            } else {
+                "Device ROM"
+            };
             self.ctx.echo(
                 MessageLevel::Fail,
                 format!("[E005004] {side} doesn't support -b option."),
@@ -695,17 +732,18 @@ impl TransferTask {
         } else {
             MAX_SIZE_IOBUF
         };
-        let chunk_size = (((max_io as f64) * MAX_TRANSFER_BUF_FACTOR) as usize).max(BUF_SIZE_DEFAULT);
+        let chunk_size =
+            (((max_io as f64) * MAX_TRANSFER_BUF_FACTOR) as usize).max(BUF_SIZE_DEFAULT);
         let mut buf = vec![0u8; chunk_size];
         let mut offset = 0u64;
 
         loop {
-            if self.stopped {
+            if self.stopped || self.ctx.is_cancelled() {
                 return false;
             }
             if let Some(ref queued) = self.ctx.queued_packages {
                 while queued.load(Ordering::Relaxed) >= MAX_REMOTE_QUEUED_PACKAGES {
-                    if self.stopped {
+                    if self.stopped || self.ctx.is_cancelled() {
                         return false;
                     }
                     tokio::time::sleep(Duration::from_millis(64)).await;
@@ -717,12 +755,21 @@ impl TransferTask {
                 Ok(n) => n,
                 Err(e) => {
                     self.last_errno = e.raw_os_error();
-                    return false;
+                    release_packet_slot(&self.ctx);
+                    self.open_file.take();
+                    // `ProcressFileIO` marks closeNotify and sends `FILE_FINISH([1])` to the
+                    // slave even on a read error.
+                    self.ctx.send_peer(HdcCommand::FileFinish as u16, vec![1u8]);
+                    return true;
                 }
             };
 
             let pkt = build_data_packet(offset, self.config.compress_type, &buf[..n]);
             self.ctx.send_peer(HdcCommand::FileData as u16, pkt);
+            // The channel writer is unbounded, so the slot is free once the frame has been
+            // enqueued. Releasing it here (instead of never) is what prevents the historical
+            // 64-packet stall.
+            release_packet_slot(&self.ctx);
             offset += n as u64;
             self.index_io = offset;
 
@@ -775,11 +822,14 @@ impl TransferTask {
                     .seek(SeekFrom::Start(pld.index))
                     .and_then(|_| file.write_all(&clear))
                 {
+                    // `ProcressFileIO` failure is handled locally: close, print the summary and
+                    // finish; upstream does not send an extra `FILE_FINISH` to the master
+                    // (`transfer.cpp:338-343`).
                     self.last_errno = e.raw_os_error();
                     self.open_file.take();
-                    self.ctx
-                        .send_peer(HdcCommand::FileFinish as u16, vec![1u8]);
-                    return true;
+                    self.emit_summary();
+                    self.ctx.finish();
+                    return false;
                 }
             }
         } else {
@@ -805,8 +855,7 @@ impl TransferTask {
             }
             self.file_cnt += 1;
             self.dir_size += self.index_io;
-            self.ctx
-                .send_peer(HdcCommand::FileFinish as u16, vec![1u8]);
+            self.ctx.send_peer(HdcCommand::FileFinish as u16, vec![1u8]);
         }
         true
     }
@@ -816,8 +865,8 @@ impl TransferTask {
         if count > 0 {
             self.open_file.take();
             if self.master {
-                self.file_cnt += 1;
-                self.dir_size += self.index_io;
+                // Master only advances the directory queue / acknowledges; file counting is
+                // done by the slave (`file.cpp:664-685` vs `file.cpp:355-362`).
                 if self.is_dir && !self.task_queue.is_empty() {
                     return self.open_next_master_from_queue();
                 }
@@ -846,7 +895,8 @@ impl TransferTask {
             self.index_io
         };
         let rate = total_size as f64 / elapsed_ms as f64;
-        if self.index_io >= self.file_size && self.last_errno.is_none() {
+        // `file.cpp:371`: success when the transfer completed OR no error was recorded.
+        if self.index_io >= self.file_size || self.last_errno.is_none() {
             self.ctx.echo(
                 MessageLevel::Ok,
                 format!(
@@ -857,7 +907,7 @@ impl TransferTask {
         } else {
             let reason = self
                 .last_errno
-                .map(|e| std::io::Error::from_raw_os_error(e).to_string())
+                .map(|e| io_error_text(&std::io::Error::from_raw_os_error(e)))
                 .unwrap_or_else(|| "I/O error".to_string());
             self.ctx.echo(
                 MessageLevel::Fail,
@@ -937,7 +987,13 @@ impl TransferTask {
 }
 
 /// Encodes one `CMD_FILE_DATA` / `CMD_APP_DATA` packet with 64-byte `TransferPayload` prefix
-/// and optional LZ4 compression (falling back to uncompressed if LZ4 does not shrink data).
+/// and optional LZ4 compression.
+///
+/// C++ `SendIOPayload` (`transfer.cpp:224-245`) calls `LZ4_compress_default` with a
+/// destination buffer of exactly `dataSize` bytes. That call returns 0 when the data
+/// cannot fit, and the sender then falls back to `COMPRESS_NONE`. `compress_chunk`
+/// reproduces exactly that rule (LZ4 only when the block is not larger than the input),
+/// so no synthetic literal-only block is needed.
 pub fn build_data_packet(index: u64, requested_compress: u8, data: &[u8]) -> Vec<u8> {
     let (compress_type, body): (u8, std::borrow::Cow<'_, [u8]>) =
         if !data.is_empty() && requested_compress == CompressType::Lz4 as u8 {
@@ -978,7 +1034,32 @@ pub fn resolve_relative(cwd: &str, path: &str) -> String {
 }
 
 pub fn path_simplify_str(input: &str) -> String {
-    path_simplify_pb(Path::new(input)).to_string_lossy().into_owned()
+    // `HdcFile::PathSimplify` (`file.cpp:251-272`) always emits an absolute path: components
+    // are joined with a leading separator, `.`/empty components are dropped and a leading `..`
+    // has nothing to pop (so `../../data/...` becomes `/data/...`). This is what makes the
+    // blacklist check immune to relative-path bypasses.
+    let mut names: Vec<&str> = Vec::new();
+    for group in input.split(['/', '\\']) {
+        if group.is_empty() || group == "." {
+            continue;
+        }
+        if group == ".." {
+            if !names.is_empty() {
+                names.pop();
+            }
+        } else {
+            names.push(group);
+        }
+    }
+    if names.is_empty() {
+        return "/".to_string();
+    }
+    let mut out = String::new();
+    for name in names {
+        out.push('/');
+        out.push_str(name);
+    }
+    out
 }
 
 pub fn path_simplify_pb(path: &Path) -> PathBuf {
@@ -998,8 +1079,18 @@ pub fn path_simplify_pb(path: &Path) -> PathBuf {
 }
 
 pub fn contains_blacklisted(path: &str) -> bool {
-    let norm = normalize_sep(&path_simplify_str(path));
+    let norm = path_simplify_str(path);
     BLACKLIST_PATHS.iter().any(|b| norm.contains(b))
+}
+
+/// Removes Rust's `(os error N)` suffix so messages match `uv_strerror_r` output.
+pub fn io_error_text(err: &std::io::Error) -> String {
+    let text = err.to_string();
+    if let Some(pos) = text.rfind(" (os error ") {
+        text[..pos].to_string()
+    } else {
+        text
+    }
 }
 
 fn normalize_sep(s: &str) -> String {
@@ -1016,6 +1107,12 @@ fn metadata_times_ns(meta: &fs::Metadata) -> (u64, u64) {
     let at = meta.accessed().map(system_time_to_ns).unwrap_or(0);
     let mt = meta.modified().map(system_time_to_ns).unwrap_or(0);
     (at, mt)
+}
+
+/// Upstream `-sync` predicate: `(uint64_t)st_mtim.tv_sec >= transferConfig.mtime`
+/// (`file.cpp:556`). Note the units mismatch is intentional.
+pub fn sync_target_is_newer(dst_mtime_ns: u64, config_mtime: u64) -> bool {
+    (dst_mtime_ns / HDC_TIME_CONVERT_BASE) >= config_mtime
 }
 
 fn metadata_file_mode(meta: &fs::Metadata, full_name: &str) -> FileMode {
@@ -1041,16 +1138,320 @@ fn metadata_file_mode(meta: &fs::Metadata, full_name: &str) -> FileMode {
     }
 }
 
-fn apply_unix_mode(path: &Path, mode: &FileMode) {
+/// Applies `-m` metadata: mode, ownership (best effort; usually root-only) and the optional
+/// platform hook (SELinux label on device).
+pub fn apply_file_mode(ctx: &TaskContext, path: &Path, mode: &FileMode) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if mode.perm > 0 {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode.perm as u32));
         }
+        // C++ always calls chown() (`transfer.cpp:582-583,856-857`); ignore failures such as
+        // EPERM for unprivileged hosts.
+        let _ = std::os::unix::fs::chown(path, Some(mode.u_id as u32), Some(mode.g_id as u32));
     }
     #[cfg(not(unix))]
     {
         let _ = (path, mode);
+    }
+    if let Some(ref hook) = ctx.file_mode_hook {
+        hook.apply(path, mode);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::TaskEvent;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    fn ctx(is_daemon: bool) -> (TaskContext, mpsc::UnboundedReceiver<TaskEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut ctx = TaskContext::host_default(7, 9, true, tx);
+        ctx.is_daemon = is_daemon;
+        (ctx, rx)
+    }
+
+    #[test]
+    fn transfer_option_parser_matches_cpp_argv_rules() {
+        let (c, _rx) = ctx(false);
+        let task = TransferTask::new(c);
+        let p = task
+            .parse_master_params(&[
+                "send".into(),
+                "-z".into(),
+                "-sync".into(),
+                "-a".into(),
+                "-m".into(),
+                "a".into(),
+                "b".into(),
+            ])
+            .unwrap();
+        assert_eq!(p.local_path, "a");
+        assert_eq!(p.remote_path, "b");
+        assert!(p.file_mode_sync);
+        assert!(!p.sandbox_mode);
+        assert_eq!(p.config.compress_type, CompressType::Lz4 as u8);
+        assert!(p.config.update_if_new && p.config.hold_timestamp);
+
+        // Upstream always takes the last two raw argv tokens.
+        let p = task
+            .parse_master_params(&["a".into(), "b".into(), "-z".into()])
+            .unwrap();
+        assert_eq!(p.local_path, "b");
+        assert_eq!(p.remote_path, "-z");
+
+        // `-cwd <dir>` and `remote` are consumed option tokens.
+        let p = task
+            .parse_master_params(&[
+                "remote".into(),
+                "-cwd".into(),
+                "/tmp".into(),
+                "-z".into(),
+                "a".into(),
+                "b".into(),
+            ])
+            .unwrap();
+        assert_eq!(p.config.client_cwd, "/tmp");
+        assert_eq!(p.local_path, "a");
+        assert_eq!(p.remote_path, "b");
+
+        // Trailing `-cwd` without operand is ignored (no operand consumed).
+        let p = task.parse_master_params(&["-cwd".into()]).unwrap();
+        assert!(p.single_path);
+        assert_eq!(p.local_path, "-cwd");
+
+        assert_eq!(
+            task.parse_master_params(&["-x".into(), "a".into(), "b".into()])
+                .unwrap_err(),
+            "Unknown file option: -x"
+        );
+        assert!(
+            task.parse_master_params(&["-z".into(), "a".into()])
+                .unwrap()
+                .single_path
+        );
+    }
+
+    #[test]
+    fn sandbox_single_path_and_usage_text_follow_server_or_daemon() {
+        let (c, _rx) = ctx(false);
+        let host = TransferTask::new(c);
+        let p = host
+            .parse_master_params(&["-b".into(), "com.x".into(), "a".into()])
+            .unwrap();
+        assert_eq!(p.local_path, "a");
+        assert_eq!(p.remote_path, ".");
+        assert!(p.sandbox_mode);
+        // Host (`serverOrDaemon == true`) prints the send usage.
+        assert!(host
+            .parse_master_params(&["-b".into()])
+            .unwrap_err()
+            .contains("Usage: hdc file send"));
+
+        let (c, _rx) = ctx(true);
+        let daemon = TransferTask::new(c);
+        // Daemon (`serverOrDaemon == false`) prints the recv usage.
+        assert!(daemon
+            .parse_master_params(&["-b".into()])
+            .unwrap_err()
+            .contains("Usage: hdc file recv"));
+    }
+
+    #[test]
+    fn blacklist_is_checked_after_absolute_simplification() {
+        assert!(contains_blacklisted("/data/service/el1/public/hdc/x"));
+        assert!(contains_blacklisted("data/service/el1/public/hdc/x"));
+        assert!(contains_blacklisted(
+            "./data/service/el2/public/hdc_service/x"
+        ));
+        assert!(contains_blacklisted("../../data/service/el1/public/hdc/x"));
+        assert!(!contains_blacklisted("/data/local/tmp/x"));
+        assert_eq!(path_simplify_str("a/./b/../c"), "/a/c");
+    }
+
+    #[test]
+    fn zero_byte_file_still_emits_one_data_packet() {
+        let pkt = build_data_packet(0, CompressType::None as u8, &[]);
+        assert_eq!(pkt.len(), PAYLOAD_PREFIX_RESERVE);
+        let pld = TransferPayload::decode_64byte_prefix(&pkt).unwrap();
+        assert_eq!(pld.index, 0);
+        assert_eq!(pld.compress_size, 0);
+        assert_eq!(pld.uncompress_size, 0);
+    }
+
+    #[test]
+    fn lz4_falls_back_to_none_for_incompressible_data() {
+        // `LZ4_compress_default` gets a destination buffer of exactly `dataSize`, so
+        // incompressible input makes it return 0 and C++ sends the chunk uncompressed.
+        let mut state = 0x1234_5678u32;
+        let data: Vec<u8> = (0..4096)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let pkt = build_data_packet(7, CompressType::Lz4 as u8, &data);
+        let pld = TransferPayload::decode_64byte_prefix(&pkt).unwrap();
+        assert_eq!(pld.compress_type, CompressType::None as u8);
+        assert_eq!(pld.index, 7);
+        assert_eq!(pld.compress_size, data.len() as u32);
+        assert_eq!(pld.uncompress_size, data.len() as u32);
+        assert_eq!(&pkt[PAYLOAD_PREFIX_RESERVE..], data.as_slice());
+    }
+
+    #[tokio::test]
+    async fn empty_directory_is_rejected_with_upstream_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c, mut rx) = ctx(false);
+        let mut task = TransferTask::new(c);
+        let cmd = format!("send {} {}", dir.path().display(), "/tmp/out");
+        assert!(!task.begin_transfer(&cmd));
+        let mut seen = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let TaskEvent::Echo { level, msg } = ev {
+                if level == MessageLevel::Fail {
+                    assert!(msg.contains("source folder is empty"));
+                    seen = true;
+                }
+            }
+        }
+        assert!(seen);
+    }
+
+    #[test]
+    fn sync_predicate_matches_upstream_units() {
+        let sec = HDC_TIME_CONVERT_BASE;
+        // No `-a`: mtime is 0, so any existing target is "same date or newer".
+        assert!(sync_target_is_newer(0, 0));
+        assert!(sync_target_is_newer(1_700_000_000 * sec, 0));
+        // `-sync` compares whole destination seconds against the raw config value.
+        assert!(sync_target_is_newer(100 * sec, 100));
+        assert!(sync_target_is_newer(101 * sec, 100));
+        assert!(!sync_target_is_newer(99 * sec, 100));
+        // With `-a` the config value is nanoseconds; seconds never reach it.
+        assert!(!sync_target_is_newer(
+            1_700_000_000 * sec,
+            1_700_000_000 * sec
+        ));
+    }
+
+    #[test]
+    fn master_records_mtime_only_with_dash_a() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("src.bin");
+        std::fs::write(&f, b"x").unwrap();
+        let (c, _rx) = ctx(false);
+        let mut task = TransferTask::new(c);
+        assert!(task.begin_transfer(&format!("send -sync {} /tmp/dst", f.display())));
+        assert_eq!(
+            task.config.mtime, 0,
+            "-sync without -a must not record mtime"
+        );
+
+        let (c, _rx) = ctx(false);
+        let mut task = TransferTask::new(c);
+        assert!(task.begin_transfer(&format!("send -a {} /tmp/dst", f.display())));
+        assert!(task.config.mtime > 0, "-a must record mtime");
+    }
+
+    #[tokio::test]
+    async fn two_hundred_packet_stream_releases_all_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("large.bin");
+        // Stable-buffer chunk is 48 KiB; 10 MiB exercises >200 packets.
+        std::fs::write(&src, vec![0x5au8; 10 * 1024 * 1024]).unwrap();
+        let (c, mut rx) = ctx(false);
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut c = c;
+        c.queued_packages = Some(Arc::clone(&counter));
+        let mut task = TransferTask::new(c);
+        assert!(task.begin_transfer(&format!(
+            "send {} {}",
+            src.display(),
+            dir.path().join("large.out").display()
+        )));
+        let flags = FeatureFlagsUnion {
+            huge_buf: false,
+            compress_lz4: false,
+            sandbox_support: true,
+        };
+        let finished = tokio::time::timeout(
+            Duration::from_secs(20),
+            task.handle_file_begin(&flags.encode()),
+        )
+        .await
+        .expect("stream stalled on queued_packages");
+        assert!(finished);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        let mut data_packets = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if let TaskEvent::SendPeer { command, .. } = ev {
+                if command == HdcCommand::FileData as u16 {
+                    data_packets += 1;
+                }
+            }
+        }
+        assert!(data_packets > 200, "data_packets={data_packets}");
+    }
+
+    #[test]
+    fn summary_prints_success_when_no_error_even_if_short() {
+        let (c, mut rx) = ctx(false);
+        let mut task = TransferTask::new(c);
+        task.file_size = 100;
+        task.index_io = 10;
+        task.file_cnt = 1;
+        task.emit_summary();
+        match rx.try_recv() {
+            Ok(TaskEvent::Echo { level, msg }) => {
+                assert_eq!(level, MessageLevel::Ok);
+                assert!(msg.starts_with("FileTransfer finish"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    struct RecordingHook {
+        seen: std::sync::Mutex<Vec<(PathBuf, u64, u64, String)>>,
+    }
+    impl crate::tasks::FileModeHook for RecordingHook {
+        fn apply(&self, path: &Path, mode: &FileMode) {
+            self.seen.lock().unwrap().push((
+                path.to_path_buf(),
+                mode.u_id,
+                mode.g_id,
+                mode.context.clone(),
+            ));
+        }
+    }
+
+    #[test]
+    fn mode_apply_invokes_platform_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let hook = Arc::new(RecordingHook {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let (mut c, _rx) = ctx(false);
+        c.file_mode_hook = Some(hook.clone());
+        let mode = FileMode {
+            perm: 0o640,
+            u_id: 1234,
+            g_id: 5678,
+            context: "u:object_r:test:s0".to_string(),
+            full_name: "f".to_string(),
+        };
+        apply_file_mode(&c, &file, &mode);
+        let seen = hook.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, file);
+        assert_eq!((seen[0].1, seen[0].2), (1234, 5678));
+        assert_eq!(seen[0].3, "u:object_r:test:s0");
     }
 }

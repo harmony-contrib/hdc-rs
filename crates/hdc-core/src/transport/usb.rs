@@ -86,7 +86,10 @@ pub fn enumerate_hdc_usb_devices() -> Result<Vec<(nusb::DeviceInfo, UsbDeviceSum
                     Direction::In => ep_in = ep.address(),
                     Direction::Out => {
                         ep_out = ep.address();
-                        max_pkt_out = ep.max_packet_size().max(MAX_PACKET_SIZE_HISPEED);
+                        // Use the descriptor value directly; a `.max(512)` floor would
+                        // misplace soft-ZLP boundaries on full-speed (64-byte) endpoints
+                        // (`host_usb.cpp:519`).
+                        max_pkt_out = ep.max_packet_size().max(1);
                     }
                 }
             }
@@ -122,7 +125,11 @@ pub struct NusbSessionTransport {
 }
 
 impl NusbSessionTransport {
-    pub async fn open_and_reset(dev_info: &nusb::DeviceInfo, summary: &UsbDeviceSummary, session_id: u32) -> Result<Self> {
+    pub async fn open_and_reset(
+        dev_info: &nusb::DeviceInfo,
+        summary: &UsbDeviceSummary,
+        session_id: u32,
+    ) -> Result<Self> {
         let dev = dev_info.open().map_err(|e| HdcError::Usb(e.to_string()))?;
         let interface = dev
             .detach_and_claim_interface(summary.interface_number)
@@ -259,7 +266,10 @@ impl SessionTransport for NusbSessionTransport {
                     .into_result()
                     .map_err(|e| HdcError::Usb(format!("bulk_in: {e}")))?;
                 if data.is_empty() {
-                    return Ok(None);
+                    // A successful zero-length bulk-in completion is a ZLP, not a
+                    // disconnect. A real unplug surfaces as an error from `into_result`
+                    // (`usb.cpp:137-193`).
+                    continue;
                 }
                 if UsbHead::is_packet_header(&data) {
                     let uh = UsbHead::decode(&data)?;

@@ -8,7 +8,7 @@
 //! - `CMD_FORWARD_CHECK_RESULT` replies with `[ctx_id BE (4B), 0x00]` on success.
 
 use super::{split_command_to_args, TaskContext};
-use hdc_proto::constants::{BUF_SIZE_DEFAULT16, MAX_IP_PORT};
+use hdc_proto::constants::{BUF_SIZE_DEFAULT16, BUF_SIZE_SMALL, MAX_IP_PORT};
 use hdc_proto::enums::{HdcCommand, MessageLevel};
 use hdc_proto::error_codes::check_path_traversal;
 use rand::Rng;
@@ -40,18 +40,21 @@ pub enum ForwardNode {
 pub fn parse_node_info(raw: &str) -> std::result::Result<ForwardNode, String> {
     let trimmed = raw.trim_end_matches('\0');
     let Some((scheme, arg)) = trimmed.split_once(':') else {
-        return Err(format!("Invalid forward node: {trimmed}"));
+        return Err("Forward parament failed".to_string());
     };
-    if arg.is_empty() {
-        return Err(format!("Empty forward node target: {trimmed}"));
+    if scheme.is_empty() || arg.is_empty() {
+        return Err("Forward parament failed".to_string());
     }
     match scheme {
         "tcp" => {
-            let port: i32 = arg
-                .parse()
-                .map_err(|_| format!("Invalid TCP port in {trimmed}"))?;
-            if port <= 0 || port > i32::from(MAX_IP_PORT) {
-                return Err(format!("TCP port out of range: {port}"));
+            // `CheckNodeInfo` (`forward.cpp:332-362`): the textual port is at most the width of
+            // `MAX_IP_PORT` and is parsed with `atoi` (non-digits stop the parse).
+            if arg.len() > MAX_IP_PORT.to_string().len() {
+                return Err("Forward parament failed".to_string());
+            }
+            let port = atoi_prefix(arg).unwrap_or(0);
+            if port <= 0 || port > i64::from(MAX_IP_PORT) {
+                return Err("Forward parament failed".to_string());
             }
             Ok(ForwardNode::Tcp(port as u16))
         }
@@ -78,14 +81,37 @@ pub fn parse_node_info(raw: &str) -> std::result::Result<ForwardNode, String> {
             }
             Ok(ForwardNode::Device(PathBuf::from(arg)))
         }
-        "jdwp" => {
-            let pid: u32 = arg
-                .parse()
-                .map_err(|_| format!("Invalid jdwp pid: {arg}"))?;
-            Ok(ForwardNode::Jdwp(pid))
-        }
+        "jdwp" => Ok(ForwardNode::Jdwp(atoi_prefix(arg).unwrap_or(0) as u32)),
         "ark" => Ok(ForwardNode::Ark(arg.to_string())),
-        _ => Err(format!("Unsupported forward type: {scheme}")),
+        // `DetechForwardType` returns false and `lastError` stays empty, so the caller prints
+        // the generic "Forward parament failed".
+        _ => Err("Forward parament failed".to_string()),
+    }
+}
+
+/// C++ `atoi` semantics: parse an optional sign and leading decimal digits, else 0.
+pub fn atoi_prefix(s: &str) -> Option<i64> {
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    let mut sign = 1i64;
+    if bytes.first() == Some(&b'-') {
+        sign = -1;
+        idx = 1;
+    } else if bytes.first() == Some(&b'+') {
+        idx = 1;
+    }
+    let start = idx;
+    let mut value = 0i64;
+    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add((bytes[idx] - b'0') as i64);
+        idx += 1;
+    }
+    if idx == start {
+        None
+    } else {
+        Some(sign * value)
     }
 }
 
@@ -202,22 +228,24 @@ impl ForwardTask {
 
     async fn begin_forward(&mut self, raw_cmd: &str) -> bool {
         let args = split_command_to_args(raw_cmd);
-        let nodes: Vec<&str> = if args
-            .first()
-            .is_some_and(|a| a == "fport" || a == "rport")
-        {
+        let nodes: Vec<&str> = if args.first().is_some_and(|a| a == "fport" || a == "rport") {
             args[1..].iter().map(String::as_str).collect()
         } else {
             args.iter().map(String::as_str).collect()
         };
         if nodes.len() < 2 {
-            self.ctx
-                .echo(MessageLevel::Fail, "Forward parament failed");
+            self.ctx.echo(MessageLevel::Fail, "Forward parament failed");
             self.ctx.finish();
             return false;
         }
         let local_str = nodes[0];
         let remote_str = nodes[1];
+        // `forward.cpp:721-723`: each argv token must fit in BUF_SIZE_SMALL.
+        if local_str.len() > BUF_SIZE_SMALL || remote_str.len() > BUF_SIZE_SMALL {
+            self.ctx.echo(MessageLevel::Fail, "Forward parament failed");
+            self.ctx.finish();
+            return false;
+        }
 
         let local_node = match parse_node_info(local_str) {
             Ok(n) => n,
@@ -238,7 +266,7 @@ impl ForwardTask {
         self.task_command = format!("{local_str} {remote_str}");
 
         if let Err(err) = self
-            .spawn_master_listener(local_node, remote_str.to_string())
+            .spawn_master_listener(local_node, local_str, remote_str.to_string())
             .await
         {
             self.ctx.echo(MessageLevel::Fail, err);
@@ -246,9 +274,8 @@ impl ForwardTask {
             return false;
         }
 
-        let mut check_payload = Vec::with_capacity(
-            4 + FORWARD_PARAM_RESERVE_BYTES + remote_str.len() + 1,
-        );
+        let mut check_payload =
+            Vec::with_capacity(4 + FORWARD_PARAM_RESERVE_BYTES + remote_str.len() + 1);
         check_payload.extend_from_slice(&listen_id.to_be_bytes());
         check_payload.extend_from_slice(&[0u8; FORWARD_PARAM_RESERVE_BYTES]);
         check_payload.extend_from_slice(remote_str.as_bytes());
@@ -261,6 +288,7 @@ impl ForwardTask {
     async fn spawn_master_listener(
         &self,
         local_node: ForwardNode,
+        local_spec: &str,
         remote_spec: String,
     ) -> std::result::Result<(), String> {
         let master_conns = Arc::clone(&self.master_conns);
@@ -269,7 +297,11 @@ impl ForwardTask {
 
         match local_node {
             ForwardNode::Tcp(port) => {
-                let listener = bind_tcp_listener(&ctx.forward_listen_ip, port).await?;
+                // Upstream binds the configured `-e` address and does **not** silently retarget
+                // to loopback (`forward.cpp:444-486`).
+                let listener = bind_tcp_listener(&ctx.forward_listen_ip, port)
+                    .await
+                    .map_err(|_| format!("TCP Port listen failed at {local_spec}"))?;
                 tokio::spawn(async move {
                     loop {
                         tokio::select! {
@@ -298,7 +330,7 @@ impl ForwardTask {
                         let _ = std::fs::create_dir_all(parent);
                     }
                     let listener = tokio::net::UnixListener::bind(&path)
-                        .map_err(|e| format!("Unix pipe bind failed: {e}"))?;
+                        .map_err(|_| "Unix pipe bind failed".to_string())?;
                     tokio::spawn(async move {
                         loop {
                             tokio::select! {
@@ -322,20 +354,112 @@ impl ForwardTask {
                 #[cfg(not(unix))]
                 {
                     let _ = (path, remote_spec);
-                    Err("Unix sockets not supported on Windows".to_string())
+                    Err("Unix pipe bind failed".to_string())
                 }
             }
-            _ => Err("Unsupported local listener node type".to_string()),
+            ForwardNode::LocalAbstract(name) => {
+                // Host `fport localabstract:<name> tcp:...`: upstream initialises a pipe and
+                // binds it when it is the master (`forward.cpp:616-651`). On Linux this is an
+                // abstract-namespace socket.
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::linux::net::SocketAddrExt;
+                    use std::os::unix::net::{
+                        SocketAddr as StdUnixAddr, UnixListener as StdUnixListener,
+                    };
+                    let addr = StdUnixAddr::from_abstract_name(name.as_bytes())
+                        .map_err(|_| "Unix pipe bind failed".to_string())?;
+                    let std_listener = StdUnixListener::bind_addr(&addr)
+                        .map_err(|_| "Unix pipe bind failed".to_string())?;
+                    std_listener
+                        .set_nonblocking(true)
+                        .map_err(|_| "Unix pipe bind failed".to_string())?;
+                    let listener = tokio::net::UnixListener::from_std(std_listener)
+                        .map_err(|_| "Unix pipe bind failed".to_string())?;
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = shutdown_rx.changed() => break,
+                                res = listener.accept() => {
+                                    let Ok((stream, _)) = res else { break; };
+                                    register_accepted_stream(
+                                        stream,
+                                        &remote_spec,
+                                        &master_conns,
+                                        &ctx,
+                                        shutdown_rx.clone(),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                    Ok(())
+                }
+                #[cfg(all(unix, not(target_os = "linux")))]
+                {
+                    // Upstream uses `uv_pipe_bind(name)`, which creates a filesystem socket at
+                    // the literal name on non-Linux Unix hosts.
+                    let path = PathBuf::from(&name);
+                    let _ = std::fs::remove_file(&path);
+                    let listener = tokio::net::UnixListener::bind(&path)
+                        .map_err(|_| "Unix pipe bind failed".to_string())?;
+                    tokio::spawn(async move {
+                        loop {
+                            tokio::select! {
+                                _ = shutdown_rx.changed() => break,
+                                res = listener.accept() => {
+                                    let Ok((stream, _)) = res else { break; };
+                                    register_accepted_stream(
+                                        stream,
+                                        &remote_spec,
+                                        &master_conns,
+                                        &ctx,
+                                        shutdown_rx.clone(),
+                                    );
+                                }
+                            }
+                        }
+                        let _ = std::fs::remove_file(&path);
+                    });
+                    Ok(())
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (name, remote_spec);
+                    Err("Unix pipe bind failed".to_string())
+                }
+            }
+            // Host-side jdwp/ark/device masters are unsupported upstream
+            // (`forward.h:68-75` returns false), surfacing as `Forward parament failed`.
+            ForwardNode::Jdwp(_) | ForwardNode::Ark(_) | ForwardNode::Device(_) => {
+                Err("Forward parament failed".to_string())
+            }
         }
     }
 
     fn handle_check_result(&mut self, payload: &[u8]) -> bool {
-        if payload.len() < 4 {
+        // `forward.cpp:1004-1010`: payload must be longer than the 4-byte ctx id.
+        if payload.len() <= 4 {
+            return false;
+        }
+        let ok = payload[4] != 0;
+        self.ctx.echo(
+            if ok {
+                MessageLevel::Ok
+            } else {
+                MessageLevel::Fail
+            },
+            format!("Forwardport result:{}", if ok { "OK" } else { "Failed" }),
+        );
+        if !ok {
+            // `CommandForwardCheckResult` frees the context and the command layer reports the
+            // generic failure before the task ends.
+            self.ctx.echo(MessageLevel::Fail, "Forward parament failed");
+            self.stop();
+            self.ctx.finish();
             return false;
         }
         let dir = if self.ctx.is_daemon { '0' } else { '1' };
-        self.ctx
-            .echo(MessageLevel::Ok, "Forwardport result:OK".to_string());
         let info = format!("{dir}|{}\0", self.task_command).into_bytes();
         self.ctx
             .server_command(HdcCommand::ForwardSuccess as u16, info);
@@ -379,6 +503,8 @@ impl ForwardTask {
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        // `SetupArkPoint` reports the failed check before returning.
+                        self.send_check_result(ctx_id, false);
                         self.ctx.echo(MessageLevel::Fail, e);
                         self.send_free_context(ctx_id);
                         self.ctx.finish();
@@ -387,18 +513,17 @@ impl ForwardTask {
                 }
             } else if let ForwardNode::Device(ref dev_path) = node {
                 if !dev_path.exists() {
-                    self.ctx
-                        .echo(MessageLevel::Fail, format!("Device not found: {}", dev_path.display()));
+                    self.send_check_result(ctx_id, false);
+                    self.ctx.echo(
+                        MessageLevel::Fail,
+                        format!("Device not found: {}", dev_path.display()),
+                    );
                     self.send_free_context(ctx_id);
                     self.ctx.finish();
                     return false;
                 }
             }
-            let mut reply = Vec::with_capacity(5);
-            reply.extend_from_slice(&ctx_id.to_be_bytes());
-            reply.push(0);
-            self.ctx
-                .send_peer(HdcCommand::ForwardCheckResult as u16, reply);
+            self.send_check_result(ctx_id, true);
             return true;
         }
 
@@ -441,18 +566,24 @@ impl ForwardTask {
                         self.send_free_context(ctx_id);
                     }
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(all(unix, not(target_os = "linux")))]
+                match tokio::net::UnixStream::connect(PathBuf::from(&name)).await {
+                    Ok(stream) => self.start_slave_stream(ctx_id, stream),
+                    Err(e) => {
+                        log::debug!("forward abstract {name} failed: {e}");
+                        self.send_free_context(ctx_id);
+                    }
+                }
+                #[cfg(not(unix))]
                 {
                     let _ = name;
                     self.send_free_context(ctx_id);
                 }
             }
-            ForwardNode::Jdwp(pid) => {
-                match self.hook.setup_jdwp(pid, false).await {
-                    Ok(Some(stream)) => self.start_slave_stream(ctx_id, stream),
-                    _ => self.send_free_context(ctx_id),
-                }
-            }
+            ForwardNode::Jdwp(pid) => match self.hook.setup_jdwp(pid, false).await {
+                Ok(Some(stream)) => self.start_slave_stream(ctx_id, stream),
+                _ => self.send_free_context(ctx_id),
+            },
             ForwardNode::Ark(spec) => {
                 let cached = self
                     .pending_ark
@@ -610,6 +741,14 @@ impl ForwardTask {
         true
     }
 
+    fn send_check_result(&self, ctx_id: u32, ok: bool) {
+        let mut reply = Vec::with_capacity(5);
+        reply.extend_from_slice(&ctx_id.to_be_bytes());
+        reply.push(u8::from(ok));
+        self.ctx
+            .send_peer(HdcCommand::ForwardCheckResult as u16, reply);
+    }
+
     fn send_free_context(&self, ctx_id: u32) {
         self.ctx.send_peer(
             HdcCommand::ForwardFreeContext as u16,
@@ -713,15 +852,15 @@ fn register_accepted_stream<S>(
 }
 
 async fn bind_tcp_listener(listen_ip: &str, port: u16) -> std::result::Result<TcpListener, String> {
+    // Only the upstream IPv4-mapped IPv6 form is rewritten; any other address is bound exactly
+    // as configured (no silent loopback retarget).
     let cleaned = listen_ip.strip_prefix("::ffff:").unwrap_or(listen_ip);
-    if let Ok(ip) = cleaned.parse::<IpAddr>() {
-        if let Ok(l) = TcpListener::bind(SocketAddr::new(ip, port)).await {
-            return Ok(l);
-        }
-    }
-    TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], port)))
+    let ip = cleaned
+        .parse::<IpAddr>()
+        .map_err(|_| format!("TCP Port listen failed at {listen_ip}"))?;
+    TcpListener::bind(SocketAddr::new(ip, port))
         .await
-        .map_err(|e| format!("TCP Port listen failed at {port}: {e}"))
+        .map_err(|_| format!("TCP Port listen failed at tcp:{port}"))
 }
 
 #[cfg(target_os = "linux")]
@@ -737,6 +876,7 @@ async fn connect_linux_abstract(name: &str) -> std::io::Result<tokio::net::UnixS
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tasks::TaskEvent;
 
     #[test]
     fn node_parsing_preserves_reserved_vs_filesystem() {
@@ -750,10 +890,130 @@ mod tests {
         );
         assert!(parse_node_info("localfilesystem:../escape").is_err());
         assert!(parse_node_info("tcp:0").is_err());
+        assert!(parse_node_info("tcp:65536").is_err());
+        assert!(parse_node_info("tcp:123456").is_err());
+        assert!(parse_node_info("ohos:1").is_err());
         assert_eq!(parse_node_info("tcp:8080").unwrap(), ForwardNode::Tcp(8080));
+        // C++ `atoi` stops at the first non-digit.
+        assert_eq!(
+            parse_node_info("tcp:8080x").unwrap(),
+            ForwardNode::Tcp(8080)
+        );
         assert_eq!(
             parse_node_info("ark:123@1@Debugger").unwrap(),
             ForwardNode::Ark("123@1@Debugger".to_string())
         );
+    }
+
+    #[test]
+    fn atoi_prefix_matches_c_semantics() {
+        assert_eq!(atoi_prefix("8080"), Some(8080));
+        assert_eq!(atoi_prefix("8080abc"), Some(8080));
+        assert_eq!(atoi_prefix("-12"), Some(-12));
+        assert_eq!(atoi_prefix("abc"), None);
+        assert_eq!(atoi_prefix(""), None);
+    }
+
+    #[tokio::test]
+    async fn host_and_daemon_tasks_pump_tcp_forward_data() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::mpsc;
+
+        // Echo target.
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+
+        // Reserve a free local listener port.
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let (htx, mut hrx) = mpsc::unbounded_channel();
+        let mut hctx = TaskContext::host_default(1, 1, false, htx);
+        hctx.forward_listen_ip = "127.0.0.1".to_string();
+        let mut host = ForwardTask::new(hctx);
+
+        let (dtx, mut drx) = mpsc::unbounded_channel();
+        let mut dctx = TaskContext::host_default(2, 1, false, dtx);
+        dctx.is_daemon = true;
+        let mut daemon = ForwardTask::new(dctx);
+
+        let cmd = format!("tcp:{listen_port} tcp:{echo_port}");
+        assert!(
+            host.command_dispatch(HdcCommand::ForwardInit as u16, cmd.as_bytes())
+                .await
+        );
+
+        let check = next_send_peer(&mut hrx, HdcCommand::ForwardCheck).await;
+        assert!(
+            daemon
+                .command_dispatch(HdcCommand::ForwardCheck as u16, &check)
+                .await
+        );
+        let verdict = next_send_peer(&mut drx, HdcCommand::ForwardCheckResult).await;
+        assert_eq!(verdict[4], 1, "check result must report success");
+        assert!(
+            host.command_dispatch(HdcCommand::ForwardCheckResult as u16, &verdict)
+                .await
+        );
+
+        let mut tcp = TcpStream::connect(("127.0.0.1", listen_port))
+            .await
+            .unwrap();
+        tcp.write_all(b"ping").await.unwrap();
+
+        let mut got = Vec::new();
+        let mut buf = [0u8; 16];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            tokio::select! {
+                res = tcp.read(&mut buf) => {
+                    let n = res.unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                    if got.len() >= 4 { break; }
+                }
+                Some(ev) = hrx.recv() => {
+                    if let TaskEvent::SendPeer { command, payload } = ev {
+                        let _ = daemon.command_dispatch(command, &payload).await;
+                    }
+                }
+                Some(ev) = drx.recv() => {
+                    if let TaskEvent::SendPeer { command, payload } = ev {
+                        let _ = host.command_dispatch(command, &payload).await;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => panic!("forward data did not flow"),
+            }
+        }
+        assert_eq!(&got[..4], b"ping");
+    }
+
+    async fn next_send_peer(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<TaskEvent>,
+        expected: HdcCommand,
+    ) -> Vec<u8> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let ev = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for SendPeer")
+                .expect("task channel closed");
+            if let TaskEvent::SendPeer { command, payload } = ev {
+                if command == expected as u16 {
+                    return payload;
+                }
+            }
+        }
     }
 }

@@ -21,6 +21,11 @@ use tokio::io::AsyncReadExt;
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 
+/// Upstream registry cap (`jdwp.cpp:406-414`). The fd-backed registration path
+/// that enforces it is Unix-only.
+#[cfg(unix)]
+const MAX_JDWP_PROCESSES: usize = 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackFilter {
     DebugOnly = 1,
@@ -81,6 +86,9 @@ impl JdwpRegistry {
     }
 
     /// Manually registers a process + Unix socket (useful in unit/integration tests and direct embedders).
+    ///
+    /// Returns `false` when the upstream 1024-entry registry cap has been hit and
+    /// the process could not be added (`jdwp.cpp:406-414`).
     #[cfg(unix)]
     pub fn register_process(
         &self,
@@ -88,10 +96,15 @@ impl JdwpRegistry {
         is_debug: bool,
         pkg_name: String,
         peer_socket: std::os::unix::net::UnixStream,
-    ) {
+    ) -> bool {
         use std::os::unix::io::AsRawFd;
         let raw_fd = peer_socket.as_raw_fd();
-        self.inner.lock().unwrap().insert(
+        let mut map = self.inner.lock().unwrap();
+        if !map.contains_key(&pid) && map.len() >= MAX_JDWP_PROCESSES {
+            log::info!("jdwp map size:{} over {MAX_JDWP_PROCESSES}", map.len());
+            return false;
+        }
+        map.insert(
             pid,
             RegisteredProc {
                 pid,
@@ -101,7 +114,9 @@ impl JdwpRegistry {
                 _keepalive: Arc::new(Mutex::new(Some(peer_socket))),
             },
         );
+        drop(map);
         self.notify_change();
+        true
     }
 
     pub fn unregister_process(&self, pid: u32) {
@@ -110,14 +125,26 @@ impl JdwpRegistry {
         }
     }
 
-    /// Formats `jpid` response (`src/daemon/daemon_unity.cpp:390-400`).
+    /// `HdcJdwp::CheckPIDExist` (`jdwp.cpp:521-526`).
+    pub fn contains(&self, pid: u32) -> bool {
+        self.inner.lock().unwrap().contains_key(&pid)
+    }
+
+    /// `AdminContext(OP_REMOVE)` (`jdwp.cpp:417-420`); returns whether the pid existed.
+    pub fn remove(&self, pid: u32) -> bool {
+        let removed = self.inner.lock().unwrap().remove(&pid).is_some();
+        if removed {
+            self.notify_change();
+        }
+        removed
+    }
+
+    /// Formats `jpid` response (`HdcJdwp::GetProcessList`, `jdwp.cpp:528-536`).
+    ///
+    /// Every registered pid is listed -- only `track-jpid` applies debug filters.
     pub fn format_jpid_list(&self) -> String {
         let map = self.inner.lock().unwrap();
-        let pids: Vec<String> = map
-            .values()
-            .filter(|p| p.is_debug)
-            .map(|p| p.pid.to_string())
-            .collect();
+        let pids: Vec<String> = map.values().map(|p| p.pid.to_string()).collect();
         if pids.is_empty() {
             EMPTY_ECHO.to_string()
         } else {
@@ -204,6 +231,48 @@ impl JdwpRegistry {
     }
 }
 
+/// Decodes either registration format supported by upstream:
+/// - plain 4-byte ASCII pid (Java apps, `jdwp.cpp:269-279`)
+/// - `JsMsgHeader` (`[len][pid][isDebug][pkg]`, JS apps)
+#[cfg(unix)]
+fn decode_registration(buf: &[u8]) -> Option<(u32, bool, String)> {
+    if buf.len() == 4 {
+        let pid = parse_ascii_pid(buf);
+        if pid == 0 {
+            return None;
+        }
+        return Some((pid, false, String::new()));
+    }
+    // C++ requires `jsMsg->msgLen == nread`.
+    if buf.len() < JsMsgHeader::HEADER_SIZE
+        || u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize != buf.len()
+    {
+        return None;
+    }
+    let hdr = JsMsgHeader::decode(buf).ok()?;
+    if hdr.pid == 0 {
+        return None;
+    }
+    Some((hdr.pid, hdr.is_debug, hdr.pkg_name))
+}
+
+/// C `atoi` semantics for the 4-byte Java registration.
+#[cfg(unix)]
+fn parse_ascii_pid(bytes: &[u8]) -> u32 {
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut value: u64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(u64::from(bytes[i] - b'0'));
+        i += 1;
+    }
+    value.min(u64::from(u32::MAX)) as u32
+}
+
 #[cfg(unix)]
 async fn handle_jdwp_client(reg: JdwpRegistry, mut stream: UnixStream) {
     let mut buf = [0u8; JsMsgHeader::HEADER_SIZE + JsMsgHeader::MAX_PKG_SIZE];
@@ -211,10 +280,9 @@ async fn handle_jdwp_client(reg: JdwpRegistry, mut stream: UnixStream) {
         Ok(n) if n > 0 => n,
         _ => return,
     };
-    let Ok(hdr) = JsMsgHeader::decode(&buf[..n]) else {
+    let Some((pid, is_debug, pkg_name)) = decode_registration(&buf[..n]) else {
         return;
     };
-    let pid = hdr.pid;
     let Ok(std_stream) = stream.into_std() else {
         return;
     };
@@ -223,7 +291,9 @@ async fn handle_jdwp_client(reg: JdwpRegistry, mut stream: UnixStream) {
         Ok(s) => s,
         Err(_) => return,
     };
-    reg.register_process(pid, hdr.is_debug, hdr.pkg_name, std_stream);
+    if !reg.register_process(pid, is_debug, pkg_name, std_stream) {
+        return;
+    }
 
     // Detect disconnect when app closes registration socket
     tokio::task::spawn_blocking(move || {
@@ -244,7 +314,9 @@ async fn handle_jdwp_client(reg: JdwpRegistry, mut stream: UnixStream) {
 }
 
 #[cfg(unix)]
-fn bind_jdwp_listener(custom_path: Option<&std::path::Path>) -> std::io::Result<tokio::net::UnixListener> {
+fn bind_jdwp_listener(
+    custom_path: Option<&std::path::Path>,
+) -> std::io::Result<tokio::net::UnixListener> {
     if let Some(p) = custom_path {
         let _ = std::fs::remove_file(p);
         if let Some(parent) = p.parent() {
@@ -259,7 +331,7 @@ fn bind_jdwp_listener(custom_path: Option<&std::path::Path>) -> std::io::Result<
         let addr = StdUnixAddr::from_abstract_name(JDWP_CONTROL_SOCKET_NAME.as_bytes())?;
         let std_listener = StdUnixListener::bind_addr(&addr)?;
         std_listener.set_nonblocking(true)?;
-        return tokio::net::UnixListener::from_std(std_listener);
+        tokio::net::UnixListener::from_std(std_listener)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -272,12 +344,17 @@ fn bind_jdwp_listener(custom_path: Option<&std::path::Path>) -> std::io::Result<
 #[cfg(unix)]
 fn send_fd_to_app(sock_fd: libc::c_int, buf: &[u8], fd_to_send: libc::c_int) -> bool {
     let payload_byte = [0u8; 1];
-    let data = if buf.is_empty() { &payload_byte[..] } else { buf };
+    let data = if buf.is_empty() {
+        &payload_byte[..]
+    } else {
+        buf
+    };
     let mut iov = libc::iovec {
         iov_base: data.as_ptr() as *mut libc::c_void,
         iov_len: data.len(),
     };
-    let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize };
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize };
     let mut cbuf = vec![0u8; cmsg_space];
 
     // SAFETY: msghdr and cmsghdr populated identically to src/daemon/jdwp.cpp:70-106.
@@ -301,5 +378,143 @@ fn send_fd_to_app(sock_fd: libc::c_int, buf: &[u8], fd_to_send: libc::c_int) -> 
             std::mem::size_of::<libc::c_int>(),
         );
         libc::sendmsg(sock_fd, &msg, 0) >= 0
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    #[test]
+    fn decodes_java_four_byte_pid_registration() {
+        assert_eq!(
+            decode_registration(b"4242"),
+            Some((4242, false, String::new()))
+        );
+        assert_eq!(
+            decode_registration(b"0007"),
+            Some((7, false, String::new()))
+        );
+        assert_eq!(
+            decode_registration(b"   9"),
+            Some((9, false, String::new()))
+        );
+        // `atoi` stops at the first non-digit.
+        assert_eq!(
+            decode_registration(b"12ab"),
+            Some((12, false, String::new()))
+        );
+        assert_eq!(decode_registration(b"nope"), None);
+        assert_eq!(decode_registration(b"0000"), None);
+    }
+
+    #[test]
+    fn decodes_js_msg_header_registration() {
+        let enc = JsMsgHeader {
+            pid: 321,
+            is_debug: true,
+            pkg_name: "com.example.app".to_string(),
+        }
+        .encode();
+        assert_eq!(
+            decode_registration(&enc),
+            Some((321, true, "com.example.app".to_string()))
+        );
+
+        // Wrong declared length / too-short package is rejected.
+        let mut bad = enc.clone();
+        bad[0] = bad[0].wrapping_add(1);
+        assert_eq!(decode_registration(&bad), None);
+        assert_eq!(decode_registration(&[1, 2, 3]), None);
+    }
+
+    #[test]
+    fn jpid_lists_every_registered_process_without_debug_filter() {
+        let reg = JdwpRegistry::new();
+        let (s1, _p1) = StdUnixStream::pair().unwrap();
+        let (s2, _p2) = StdUnixStream::pair().unwrap();
+        assert!(reg.register_process(1001, true, "com.dbg".into(), s1));
+        assert!(reg.register_process(1002, false, "com.rel".into(), s2));
+        assert_eq!(reg.format_jpid_list(), "1001\n1002");
+        assert!(reg.contains(1002));
+        assert!(reg.remove(1002));
+        assert!(!reg.contains(1002));
+        assert!(!reg.remove(1002));
+        assert_eq!(reg.format_jpid_list(), "1001");
+    }
+
+    #[test]
+    fn track_frame_is_empty_when_no_process_matches() {
+        let reg = JdwpRegistry::new();
+        let (s1, _p1) = StdUnixStream::pair().unwrap();
+        reg.register_process(1002, false, "com.rel".into(), s1);
+        assert_eq!(reg.format_track_frame(TrackFilter::DebugOnly), "");
+        assert_eq!(
+            reg.format_track_frame(TrackFilter::AllWithoutFlag),
+            "000d\n1002 com.rel\n"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod registration_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    async fn wait_until(mut check: impl FnMut() -> bool) -> bool {
+        for _ in 0..100 {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn java_pid_registration_registers_and_cleans_up_on_disconnect() {
+        let reg = Arc::new(JdwpRegistry::new());
+        let (daemon_sock, mut app_sock) = tokio::net::UnixStream::pair().unwrap();
+        let handler = {
+            let reg = Arc::clone(&reg);
+            tokio::spawn(async move { handle_jdwp_client((*reg).clone(), daemon_sock).await })
+        };
+
+        app_sock.write_all(b"4321").await.unwrap();
+        app_sock.flush().await.unwrap();
+        assert!(
+            wait_until(|| reg.contains(4321)).await,
+            "bare Java pid was not registered"
+        );
+
+        drop(app_sock);
+        assert!(
+            wait_until(|| !reg.contains(4321)).await,
+            "pid was not cleaned up on disconnect"
+        );
+        let _ = handler.await;
+    }
+
+    #[tokio::test]
+    async fn js_header_registration_is_accepted() {
+        let reg = Arc::new(JdwpRegistry::new());
+        let (daemon_sock, mut app_sock) = tokio::net::UnixStream::pair().unwrap();
+        let handler = {
+            let reg = Arc::clone(&reg);
+            tokio::spawn(async move { handle_jdwp_client((*reg).clone(), daemon_sock).await })
+        };
+        let frame = JsMsgHeader {
+            pid: 8765,
+            is_debug: true,
+            pkg_name: "com.example.js".to_string(),
+        }
+        .encode();
+        app_sock.write_all(&frame).await.unwrap();
+        app_sock.flush().await.unwrap();
+        assert!(wait_until(|| reg.contains(8765)).await);
+        drop(app_sock);
+        let _ = handler.await;
     }
 }

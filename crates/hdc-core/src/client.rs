@@ -1,13 +1,14 @@
 //! HDC channel client, remote task executor, hilog parser, and high-level third-party
 //! Rust SDK (`HdcClient`, `DirectSession`).
 
+use crate::config::hdc_tmp_dir;
 use crate::config::{parse_listen_host_port, RuntimeConfig};
 use crate::crypto::{generate_legacy_keygen_pair, SessionKeyPair};
-use crate::instance::{check_server_running, pid_file_path_in, ServerLockState, kill_process};
-use crate::config::hdc_tmp_dir;
+use crate::instance::{check_server_running, kill_process, pid_file_path_in, ServerLockState};
 use crate::server::{pullup_server, read_channel_frame};
 use crate::session::{
-    spawn_host_session, ChannelPacket, DaemonMeta, HandshakeOutcome, HdcSessionHandle, SessionConfig,
+    spawn_host_session, ChannelPacket, DaemonMeta, HandshakeOutcome, HdcSessionHandle,
+    SessionConfig,
 };
 use crate::subserver::kill_all_subservers;
 use crate::tasks::app::AppTask;
@@ -21,13 +22,11 @@ use crate::{HdcError, Result};
 use hdc_proto::constants::*;
 use hdc_proto::enums::{ConnStatus, ConnType, HdcCommand};
 use hdc_proto::headers::{
-    decode_channel_cmd_payload, encode_channel_cmd_payload, encode_channel_frame,
-    ChannelHandShake,
+    decode_channel_cmd_payload, encode_channel_cmd_payload, encode_channel_frame, ChannelHandShake,
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -111,12 +110,96 @@ pub struct ChannelExecOptions {
 /// Low-level channel client talking to `HdcServer` over TCP (`ChannelHandShake` + 4B BE frames).
 pub struct HdcChannelClient;
 
+/// Upstream prints this line to stderr when the server cannot be reached
+/// (`CommandWorker`, `client.cpp:726-737`).
+pub const CONNECT_SERVER_FAILED_MSG: &str = "Connect server failed";
+/// `PrintConnectionError` prefix (`client.cpp:142-157`).
+pub const HDC_SERVER_CONNECTION_FAILED_MSG: &str = "[E002110] HDC server connection failed";
+/// `maxWaitRetry = 1200` ticks at `UV_START_REPEAT = 10ms` => ~12s (`client.cpp:728-730`).
+pub const SERVER_CONNECT_WAIT: Duration = Duration::from_secs(12);
+const SERVER_CONNECT_POLL_MS: u64 = 10;
+
+/// Extracts the raw OS-level reason from a server connect failure, without
+/// the duplicated `connection failed: Connect server failed (...)` wrapper.
+pub fn server_connect_error_reason(err: &HdcError) -> Option<&str> {
+    match err {
+        HdcError::ConnectionFailed(reason) => Some(reason.as_str()),
+        _ => None,
+    }
+}
+
+/// `ListTargetsAll`: `list targets -v` appends `\thdc` to every line, including `[Empty]`
+/// (`client.cpp:1321-1338`).
+pub fn format_list_targets_verbose(text: &str) -> String {
+    text.replace('\n', "\thdc\n")
+}
+
+fn tty_warning_line() -> String {
+    format!("[W][{}] Not support stdio TTY mode\n", log_timestamp())
+}
+
+/// `[W][<localtime>.<millis>]` prefix used by `Base::PrintLogEx` (`base.cpp:131-163, 820-847`).
+fn log_timestamp() -> String {
+    #[cfg(unix)]
+    {
+        use std::ffi::CStr;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_millis();
+        // SAFETY: `localtime_r` writes into a caller-owned `tm`; the format string is NUL
+        // terminated and the output buffer is sized for the fixed format.
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&now, &mut tm).is_null() {
+                return format!("{now}.{millis:03}");
+            }
+            let mut buf = [0i8; 32];
+            let fmt = b"%Y-%m-%d %H:%M:%S\0";
+            libc::strftime(
+                buf.as_mut_ptr(),
+                buf.len(),
+                fmt.as_ptr() as *const libc::c_char,
+                &tm,
+            );
+            let base = CStr::from_ptr(buf.as_ptr()).to_string_lossy();
+            format!("{base}.{millis:03}")
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let dur = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        format!("{}.{:03}", dur.as_secs(), dur.subsec_millis())
+    }
+}
+
 impl HdcChannelClient {
-    /// Connects to `HdcServer` with 6x 500ms retries matching `HdcClient::Connect` (`client.cpp:1061`).
+    /// Connects to `HdcServer`, retrying for ~12s with 10ms polls as upstream does
+    /// (`client.cpp:726-737`).
     pub async fn connect_to_server(
         server_addr: &str,
         auto_pullup: bool,
         log_level: u8,
+    ) -> Result<TcpStream> {
+        Self::connect_to_server_with_deadline(
+            server_addr,
+            auto_pullup,
+            log_level,
+            SERVER_CONNECT_WAIT,
+        )
+        .await
+    }
+
+    /// Connect with an explicit retry window (tests use a short window).
+    pub async fn connect_to_server_with_deadline(
+        server_addr: &str,
+        auto_pullup: bool,
+        log_level: u8,
+        wait: Duration,
     ) -> Result<TcpStream> {
         let (host, port) = parse_listen_host_port(server_addr).ok_or_else(|| {
             HdcError::InvalidArgument(format!("invalid server address: {server_addr}"))
@@ -127,14 +210,21 @@ impl HdcChannelClient {
             host.as_str()
         };
 
-        if auto_pullup && matches!(check_server_running(&hdc_tmp_dir()), Ok(ServerLockState::NotRunning)) {
+        if auto_pullup
+            && matches!(
+                check_server_running(&hdc_tmp_dir()),
+                Ok(ServerLockState::NotRunning)
+            )
+        {
             let _ = pullup_server(server_addr, log_level);
         }
 
-        let mut last_err = None;
-        for attempt in 0..=TCP_CONNECT_MAX_RETRY_COUNT {
-            match tokio::time::timeout(
-                Duration::from_secs(2),
+        let deadline = tokio::time::Instant::now() + wait;
+        let last_err: std::io::Error = loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let attempt_timeout = remaining.min(Duration::from_secs(2));
+            let err = match tokio::time::timeout(
+                attempt_timeout,
                 TcpStream::connect((connect_host, port)),
             )
             .await
@@ -143,24 +233,19 @@ impl HdcChannelClient {
                     let _ = stream.set_nodelay(true);
                     return Ok(stream);
                 }
-                Ok(Err(e)) => last_err = Some(e),
+                Ok(Err(e)) => e,
                 Err(_) => {
-                    last_err = Some(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "connect server timeout",
-                    ))
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "connect server timeout")
                 }
+            };
+            if tokio::time::Instant::now() >= deadline {
+                break err;
             }
-            if attempt < TCP_CONNECT_MAX_RETRY_COUNT {
-                tokio::time::sleep(Duration::from_millis(TCP_CONNECT_RETRY_TIME_MS)).await;
-            }
-        }
-        Err(HdcError::ConnectionFailed(format!(
-            "Connect server failed ({connect_host}:{port}): {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "unknown error".to_string())
-        )))
+            tokio::time::sleep(Duration::from_millis(SERVER_CONNECT_POLL_MS)).await;
+        };
+        // Expose only the raw reason: the CLI wrapper owns the "Connect server failed" /
+        // "[E002110] ..." presentation (`client.cpp:142-157, 726-737`).
+        Err(HdcError::ConnectionFailed(last_err.to_string()))
     }
 
     /// Executes a single HDC CLI command against `server_addr` and returns the collected output.
@@ -175,20 +260,31 @@ impl HdcChannelClient {
         let is_wait = command.starts_with(CMDSTR_WAIT_FOR);
         let is_spawn = command.starts_with(CMDSTR_SPAWN_SUB);
         let mut spawn_retries = 0usize;
+        // Upstream re-issues `wait`/`spawn-sub` quietly and prints only the final result
+        // (`WaitFor`/`WaitForSpawn`, `client.cpp:1280-1318`).
+        let mut attempt_opts = opts.clone();
+        if is_wait || is_spawn {
+            attempt_opts.stream_to_stdout = false;
+        }
 
         loop {
-            let out = Self::execute_once(server_addr, &resolved_key, command, &opts).await?;
+            let out =
+                Self::execute_once(server_addr, &resolved_key, command, &attempt_opts).await?;
             if is_wait && out.starts_with("[Fail]No any connected target") {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
             if is_spawn
                 && out.starts_with("Subserver started, connecting USB")
-                && spawn_retries < 10
+                && spawn_retries <= 10
             {
                 spawn_retries += 1;
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
+            }
+            if (is_wait || is_spawn) && opts.stream_to_stdout && !out.is_empty() {
+                print!("{out}");
+                let _ = std::io::stdout().flush();
             }
             return Ok(out);
         }
@@ -204,7 +300,9 @@ impl HdcChannelClient {
             Self::connect_to_server(server_addr, opts.auto_pullup, opts.log_level).await?;
 
         let Some(srv_hs_bytes) = read_channel_frame(&mut stream).await? else {
-            return Err(HdcError::ConnectionFailed("server closed on handshake".to_string()));
+            return Err(HdcError::ConnectionFailed(
+                "server closed on handshake".to_string(),
+            ));
         };
         let srv_hs = ChannelHandShake::decode(&srv_hs_bytes)?;
         let channel_id = srv_hs.channel_id();
@@ -212,10 +310,12 @@ impl HdcChannelClient {
 
         let is_wait_with_key = command.starts_with(CMDSTR_WAIT_FOR) && !connect_key.is_empty();
         let mut cli_hs =
-            ChannelHandShake::from_client(srv_hs.banner, connect_key, is_wait_with_key);
+            ChannelHandShake::from_client_checked(srv_hs.banner, connect_key, is_wait_with_key)?;
         cli_hs.version = srv_hs.version;
-        let cli_hs_bytes = cli_hs.encode();
-        stream.write_all(&encode_channel_frame(&cli_hs_bytes)).await?;
+        let cli_hs_bytes = cli_hs.encode_checked()?;
+        stream
+            .write_all(&encode_channel_frame(&cli_hs_bytes))
+            .await?;
 
         let mut cmd_bytes = command.as_bytes().to_vec();
         cmd_bytes.push(0);
@@ -225,6 +325,16 @@ impl HdcChannelClient {
         let is_check_server = command == CMDSTR_CHECK_SERVER;
         let is_list_v = command.starts_with("list targets -v");
         let is_interactive = opts.stdin_to_tty && is_interactive_shell_command(command);
+        let mut output = String::new();
+        if is_interactive_shell_command(command) && !opts.stdin_to_tty {
+            // `BindLocalStd`: interactive shell without a TTY stdin (`client.cpp:960-965`).
+            let line = tty_warning_line();
+            if opts.stream_to_stdout {
+                print!("{line}");
+                let _ = std::io::stdout().flush();
+            }
+            output.push_str(&line);
+        }
 
         let _tty_guard = if is_interactive {
             Some(RawTtyGuard::enter_if_tty())
@@ -252,7 +362,6 @@ impl HdcChannelClient {
         let (task_ev_tx, mut task_ev_rx) = mpsc::unbounded_channel::<TaskEvent>();
         let mut transfer_task: Option<TransferTask> = None;
         let mut app_task: Option<AppTask> = None;
-        let mut output = String::new();
         let mut pacer = InteractiveOutputPacer::new();
 
         loop {
@@ -291,8 +400,10 @@ impl HdcChannelClient {
                     }
 
                     let mut text = String::from_utf8_lossy(&bytes).into_owned();
-                    if is_list_v && !text.starts_with(EMPTY_ECHO) {
-                        text = text.replace('\n', "\thdc\n");
+                    // `ListTargetsAll` appends `\thdc` to every line, including `[Empty]`
+                    // (`client.cpp:1322-1327`).
+                    if is_list_v {
+                        text = format_list_targets_verbose(&text);
                     }
                     if opts.stream_to_stdout {
                         let stdout = std::io::stdout();
@@ -367,7 +478,8 @@ async fn dispatch_remote_channel_packet(
                 let mut ctx =
                     TaskContext::host_default(channel_id, 0, is_stable_buf, task_ev_tx.clone());
                 ctx.channel_task = true;
-                ctx.queued_packages = Some(Arc::new(AtomicUsize::new(0)));
+                ctx.queued_packages =
+                    Some(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
                 *transfer_task = Some(TransferTask::new(ctx));
             }
             if let Some(ref mut t) = transfer_task {
@@ -386,7 +498,8 @@ async fn dispatch_remote_channel_packet(
                 let mut ctx =
                     TaskContext::host_default(channel_id, 0, is_stable_buf, task_ev_tx.clone());
                 ctx.channel_task = true;
-                ctx.queued_packages = Some(Arc::new(AtomicUsize::new(0)));
+                ctx.queued_packages =
+                    Some(std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
                 *app_task = Some(AppTask::new(ctx));
             }
             if let Some(ref mut a) = app_task {
@@ -447,6 +560,9 @@ pub fn kill_local_server() -> Result<bool> {
         .parse()
         .map_err(|_| HdcError::CommandFailed("invalid server pid file".to_string()))?;
     kill_process(pid)?;
+    // Match `CMD_SERVER_KILL`/Ctrl-C teardown: drop instance metadata so a subsequent
+    // `hdc start` does not trip over stale `.HDCServer.info`/`.pid`.
+    crate::instance::clear_server_instance_files(&tmp);
     Ok(true)
 }
 
@@ -679,11 +795,7 @@ impl HdcClient {
         Ok(out.trim().to_string())
     }
 
-    pub async fn install(
-        &self,
-        paths: &[PathBuf],
-        opts: &InstallOptions,
-    ) -> Result<String> {
+    pub async fn install(&self, paths: &[PathBuf], opts: &InstallOptions) -> Result<String> {
         let mut cmd = String::from("install");
         if opts.replace {
             cmd.push_str(" -r");
@@ -853,9 +965,9 @@ impl DirectSession {
 
     async fn run_one_shot(&self, cmd: u16, payload: Vec<u8>) -> Result<String> {
         let cid = self.alloc_cid();
-        let mut rx = self
-            .handle
-            .register_channel(cid, false, false, "::ffff:127.0.0.1".to_string())?;
+        let mut rx =
+            self.handle
+                .register_channel(cid, false, false, "::ffff:127.0.0.1".to_string())?;
         self.handle.send_frame(cid, cmd, payload)?;
         let mut out = String::new();
         while let Some(pkt) = rx.recv().await {
@@ -874,7 +986,9 @@ impl DirectSession {
     pub async fn shell(&self, cmd: &str) -> Result<String> {
         let mut p = cmd.as_bytes().to_vec();
         p.push(0);
-        let out = self.run_one_shot(HdcCommand::UnityExecute as u16, p).await?;
+        let out = self
+            .run_one_shot(HdcCommand::UnityExecute as u16, p)
+            .await?;
         check_fail_echo(&out)?;
         Ok(out)
     }
@@ -902,9 +1016,9 @@ impl DirectSession {
         opts: &TransferOptions,
     ) -> Result<String> {
         let cid = self.alloc_cid();
-        let mut rx = self
-            .handle
-            .register_channel(cid, false, false, "::ffff:127.0.0.1".to_string())?;
+        let mut rx =
+            self.handle
+                .register_channel(cid, false, false, "::ffff:127.0.0.1".to_string())?;
         let flags = opts.format_flags();
         let param = format!(
             "{} {} {}",
@@ -938,9 +1052,9 @@ impl DirectSession {
         opts: &TransferOptions,
     ) -> Result<String> {
         let cid = self.alloc_cid();
-        let mut rx = self
-            .handle
-            .register_channel(cid, false, false, "::ffff:127.0.0.1".to_string())?;
+        let mut rx =
+            self.handle
+                .register_channel(cid, false, false, "::ffff:127.0.0.1".to_string())?;
         let flags = opts.format_flags();
         let param = format!(
             "{} {} {}\0",
@@ -967,9 +1081,9 @@ impl DirectSession {
 
     pub async fn install(&self, paths: &[PathBuf], opts: &InstallOptions) -> Result<String> {
         let cid = self.alloc_cid();
-        let mut rx = self
-            .handle
-            .register_channel(cid, false, false, "::ffff:127.0.0.1".to_string())?;
+        let mut rx =
+            self.handle
+                .register_channel(cid, false, false, "::ffff:127.0.0.1".to_string())?;
         let mut param = String::new();
         if opts.replace {
             param.push_str("-r ");
@@ -1006,9 +1120,9 @@ impl DirectSession {
 
     pub async fn uninstall(&self, package: &str, opts: &UninstallOptions) -> Result<String> {
         let cid = self.alloc_cid();
-        let mut rx = self
-            .handle
-            .register_channel(cid, false, false, "::ffff:127.0.0.1".to_string())?;
+        let mut rx =
+            self.handle
+                .register_channel(cid, false, false, "::ffff:127.0.0.1".to_string())?;
         let mut param = String::new();
         if opts.shared {
             param.push_str("-s ");
@@ -1066,5 +1180,58 @@ fn check_fail_echo(out: &str) -> Result<()> {
         Err(HdcError::CommandFailed(rest.trim().to_string()))
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connect_failure_exposes_reason_without_duplicated_wrapper() {
+        // Grab an unused local port by binding then dropping the listener.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let addr = format!("127.0.0.1:{port}");
+
+        let err = HdcChannelClient::connect_to_server_with_deadline(
+            &addr,
+            false,
+            0,
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        let reason = server_connect_error_reason(&err).expect("connection failure");
+        // The raw reason must not repeat the client wrapper; the CLI owns presentation.
+        assert!(!reason.contains("Connect server failed"), "{reason}");
+        assert!(!err.to_string().contains("connection failed:"), "{err}");
+
+        // Exact upstream stderr contract (`client.cpp:142-157, 726-737`).
+        let stderr =
+            format!("{CONNECT_SERVER_FAILED_MSG}\n{HDC_SERVER_CONNECTION_FAILED_MSG}: {reason}\n");
+        assert!(stderr.starts_with("Connect server failed\n[E002110] HDC server connection failed"));
+        assert!(!stderr.contains("Connect server failed ("), "{stderr}");
+    }
+
+    #[test]
+    fn list_targets_verbose_appends_hdc_even_when_empty() {
+        assert_eq!(
+            format_list_targets_verbose("[Empty]\r\n"),
+            "[Empty]\r\thdc\n"
+        );
+        assert_eq!(
+            format_list_targets_verbose("abc\t\tTCP\tConnected\tdev\n"),
+            "abc\t\tTCP\tConnected\tdev\thdc\n"
+        );
+    }
+
+    #[test]
+    fn non_tty_interactive_shell_warning_matches_upstream_shape() {
+        let line = tty_warning_line();
+        assert!(line.starts_with("[W]["), "{line}");
+        assert!(line.contains("] Not support stdio TTY mode\n"), "{line}");
+        assert!(line.ends_with('\n'));
     }
 }

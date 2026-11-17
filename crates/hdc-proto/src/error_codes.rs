@@ -52,7 +52,8 @@ pub const ERR_E003004_DEVICE_UNSUPPORT_SHELL_OPT: &str =
     "[E003004] Device does not support this shell option";
 pub const ERR_E003005_PARAM_MISSING: &str =
     "[E003005] The parameter is missing, correct your input by referring below:\nUsage: hdc shell [-b bundlename] [COMMAND...]";
-pub const ERR_E003007_INVALID_OPT_PARAM: &str = "[E003007] Internal error: Invalid option parameters";
+pub const ERR_E003007_INVALID_OPT_PARAM: &str =
+    "[E003007] Internal error: Invalid option parameters";
 pub const ERR_E003008_TLV_ADD_FAILED: &str =
     "[E003008] Internal error: Failed to add value to TLV buffer";
 pub const ERR_E003009_TLV_INVALID: &str = "[E003009] Internal error: Invalid tlv buffer";

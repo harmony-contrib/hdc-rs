@@ -4,6 +4,7 @@ pub mod client;
 pub mod config;
 pub mod crypto;
 pub mod error;
+mod help_text;
 pub mod instance;
 pub mod logging;
 pub mod server;

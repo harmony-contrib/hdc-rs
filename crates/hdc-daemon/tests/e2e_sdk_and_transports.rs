@@ -5,7 +5,10 @@ use hdc_core::client::{
 use hdc_core::config::{EnvConfig, RuntimeConfig};
 use hdc_core::crypto::load_or_generate_session_keypair;
 use hdc_core::server::HdcServer;
-use hdc_core::session::{spawn_host_session, ChannelPacket, HandshakeOutcome, SessionConfig};
+use hdc_core::session::HandshakeOutcome;
+#[cfg(unix)]
+use hdc_core::session::{spawn_host_session, ChannelPacket, SessionConfig};
+#[cfg(unix)]
 use hdc_core::transport::tcp::TcpSessionTransport;
 use hdc_core::transport::uart::{MockSerialWire, UartLinkTransport};
 use hdc_core::transport::usb::MockUsbTransport;
@@ -14,7 +17,9 @@ use hdc_daemon::{
     HdcDaemon, JdwpRegistry, MemoryFlashBackend, MemoryPropertyStore, StaticAuthConfirm,
     SystemOrSimBmExecutor, SystemPropertyProvider, UserPermit,
 };
-use hdc_proto::enums::{ConnStatus, ConnType, HdcCommand};
+#[cfg(unix)]
+use hdc_proto::enums::HdcCommand;
+use hdc_proto::enums::{ConnStatus, ConnType};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -55,11 +60,17 @@ fn clean_env(encrypt_tcp: bool) -> EnvConfig {
     env
 }
 
-async fn start_server(encrypt_channel: bool) -> (Arc<HdcServer>, String, tokio::task::JoinHandle<()>) {
+async fn start_server(
+    encrypt_channel: bool,
+) -> (Arc<HdcServer>, String, tokio::task::JoinHandle<()>) {
     ensure_isolated_home();
-    let srv = HdcServer::bind("127.0.0.1:0", RuntimeConfig::default(), clean_env(encrypt_channel))
-        .await
-        .unwrap();
+    let srv = HdcServer::bind(
+        "127.0.0.1:0",
+        RuntimeConfig::default(),
+        clean_env(encrypt_channel),
+    )
+    .await
+    .unwrap();
     let addr = srv.listen_connect_string();
     let srv_run = Arc::clone(&srv);
     let handle = tokio::spawn(async move {
@@ -206,7 +217,10 @@ async fn e2e_tcp_tls13_psk_encrypted_session_and_downgrade_protection() {
     assert!(res.contains("Connect OK"), "res={res:?}");
     let daemons = srv.list_daemons();
     let meta = daemons.iter().find(|d| d.connect_key == d_key).unwrap();
-    assert!(meta.tls_active, "expected tls_active=true on encrypted session");
+    assert!(
+        meta.tls_active,
+        "expected tls_active=true on encrypted session"
+    );
 
     let sh = client.shell("echo tls_psk_shell_ok").await.unwrap();
     assert!(sh.contains("tls_psk_shell_ok"), "sh={sh:?}");
@@ -231,7 +245,10 @@ async fn e2e_tcp_tls13_psk_encrypted_session_and_downgrade_protection() {
         )
         .await
         .unwrap();
-    assert!(send_res.contains("FileTransfer finish"), "send_res={send_res:?}");
+    assert!(
+        send_res.contains("FileTransfer finish"),
+        "send_res={send_res:?}"
+    );
     assert_eq!(std::fs::read(&big_remote).unwrap(), raw);
 
     let recv_res = client
@@ -245,7 +262,10 @@ async fn e2e_tcp_tls13_psk_encrypted_session_and_downgrade_protection() {
         )
         .await
         .unwrap();
-    assert!(recv_res.contains("FileTransfer finish"), "recv_res={recv_res:?}");
+    assert!(
+        recv_res.contains("FileTransfer finish"),
+        "recv_res={recv_res:?}"
+    );
     assert_eq!(std::fs::read(&big_dst).unwrap(), raw);
 
     // 2. Downgrade protection: encrypted server must reject unauthenticated plaintext daemon
@@ -254,7 +274,10 @@ async fn e2e_tcp_tls13_psk_encrypted_session_and_downgrade_protection() {
         .force_auth_enable(false)
         .build();
     let (plain_addr, _pdh) = plain_daemon.start_tcp_listener().await.unwrap();
-    let err = client.connect_target(&plain_addr.to_string()).await.unwrap_err();
+    let err = client
+        .connect_target(&plain_addr.to_string())
+        .await
+        .unwrap_err();
     assert!(
         err.to_string().contains("Connect failed"),
         "expected downgrade rejection, got {err}"
@@ -298,7 +321,10 @@ async fn e2e_mock_usb_soft_zlp_and_reconnect() {
         .build();
 
     let targets = client.list_targets_verbose().await.unwrap();
-    let usb_target = targets.iter().find(|t| t.connect_key == "usb-dev-1").unwrap();
+    let usb_target = targets
+        .iter()
+        .find(|t| t.connect_key == "usb-dev-1")
+        .unwrap();
     assert_eq!(usb_target.conn_type, ConnType::Usb);
     assert_eq!(usb_target.conn_status, ConnStatus::Connected);
 
@@ -373,7 +399,10 @@ async fn e2e_mock_uart_lossy_retransmit_session() {
         .build();
 
     let targets = client.list_targets_verbose().await.unwrap();
-    let t = targets.iter().find(|t| t.connect_key == "uart-dev-1").unwrap();
+    let t = targets
+        .iter()
+        .find(|t| t.connect_key == "uart-dev-1")
+        .unwrap();
     assert_eq!(t.conn_type, ConnType::Serial);
     assert_eq!(t.conn_status, ConnStatus::Connected);
 
@@ -390,12 +419,18 @@ async fn e2e_mock_uart_lossy_retransmit_session() {
         .send_file(&src, remote.to_str().unwrap(), &TransferOptions::default())
         .await
         .unwrap();
-    assert!(send_out.contains("FileTransfer finish"), "send_out={send_out:?}");
+    assert!(
+        send_out.contains("FileTransfer finish"),
+        "send_out={send_out:?}"
+    );
     let recv_out = client
         .recv_file(remote.to_str().unwrap(), &back, &TransferOptions::default())
         .await
         .unwrap();
-    assert!(recv_out.contains("FileTransfer finish"), "recv_out={recv_out:?}");
+    assert!(
+        recv_out.contains("FileTransfer finish"),
+        "recv_out={recv_out:?}"
+    );
     assert_eq!(std::fs::read(&back).unwrap(), data);
 
     srv.shutdown();
@@ -480,11 +515,18 @@ async fn e2e_sdk_files_sandbox_blacklist_control_apps_forwards_jdwp_flashd_and_d
     client.connect_target(&d_key).await.unwrap();
 
     // A. shell & shell_bundle & invalid bundle [E003001]
-    assert!(client.shell("echo sdk_shell_ok").await.unwrap().contains("sdk_shell_ok"));
+    assert!(client
+        .shell("echo sdk_shell_ok")
+        .await
+        .unwrap()
+        .contains("sdk_shell_ok"));
     let bundle_dir = sandbox_root.join("com.example.app");
     std::fs::create_dir_all(&bundle_dir).unwrap();
     let pwd_cmd = if cfg!(windows) { "cd" } else { "pwd" };
-    let b_out = client.shell_bundle("com.example.app", pwd_cmd).await.unwrap();
+    let b_out = client
+        .shell_bundle("com.example.app", pwd_cmd)
+        .await
+        .unwrap();
     assert!(
         b_out.trim().ends_with("com.example.app"),
         "bundle pwd={b_out:?}"
@@ -498,12 +540,20 @@ async fn e2e_sdk_files_sandbox_blacklist_control_apps_forwards_jdwp_flashd_and_d
     let zero_dst = work.join("empty_back.bin");
     std::fs::write(&zero_src, b"").unwrap();
     client
-        .send_file(&zero_src, zero_rem.to_str().unwrap(), &TransferOptions::default())
+        .send_file(
+            &zero_src,
+            zero_rem.to_str().unwrap(),
+            &TransferOptions::default(),
+        )
         .await
         .unwrap();
     assert!(std::fs::read(&zero_rem).unwrap().is_empty());
     client
-        .recv_file(zero_rem.to_str().unwrap(), &zero_dst, &TransferOptions::default())
+        .recv_file(
+            zero_rem.to_str().unwrap(),
+            &zero_dst,
+            &TransferOptions::default(),
+        )
         .await
         .unwrap();
     assert!(std::fs::read(&zero_dst).unwrap().is_empty());
@@ -568,10 +618,17 @@ async fn e2e_sdk_files_sandbox_blacklist_control_apps_forwards_jdwp_flashd_and_d
     let dir_existing = work.join("tree_existing");
     std::fs::create_dir_all(&dir_existing).unwrap();
     client
-        .send_file(&dir_src, dir_existing.to_str().unwrap(), &TransferOptions::default())
+        .send_file(
+            &dir_src,
+            dir_existing.to_str().unwrap(),
+            &TransferOptions::default(),
+        )
         .await
         .unwrap();
-    assert_eq!(std::fs::read(dir_existing.join("tree/root.txt")).unwrap(), b"R");
+    assert_eq!(
+        std::fs::read(dir_existing.join("tree/root.txt")).unwrap(),
+        b"R"
+    );
     assert_eq!(
         std::fs::read(dir_existing.join("tree/nested/leaf.txt")).unwrap(),
         b"L"
@@ -579,11 +636,18 @@ async fn e2e_sdk_files_sandbox_blacklist_control_apps_forwards_jdwp_flashd_and_d
 
     let dir_new = work.join("tree_new");
     client
-        .send_file(&dir_src, dir_new.to_str().unwrap(), &TransferOptions::default())
+        .send_file(
+            &dir_src,
+            dir_new.to_str().unwrap(),
+            &TransferOptions::default(),
+        )
         .await
         .unwrap();
     assert_eq!(std::fs::read(dir_new.join("root.txt")).unwrap(), b"R");
-    assert_eq!(std::fs::read(dir_new.join("nested/leaf.txt")).unwrap(), b"L");
+    assert_eq!(
+        std::fs::read(dir_new.join("nested/leaf.txt")).unwrap(),
+        b"L"
+    );
 
     // -b sandbox transfer + missing bundle [E005102] + blacklist [E005008]
     let sb_src = work.join("sb.txt");
@@ -747,7 +811,7 @@ async fn e2e_sdk_files_sandbox_blacklist_control_apps_forwards_jdwp_flashd_and_d
         jdwp.register_process(1002, false, "com.rel.app".to_string(), s2);
 
         let jpids = client.list_jdwp().await.unwrap();
-        assert_eq!(jpids, vec!["1001".to_string()]);
+        assert_eq!(jpids, vec!["1001".to_string(), "1002".to_string()]);
     }
 
     // G. Flashd: update, flash -f, erase -f, format -f
@@ -775,7 +839,12 @@ async fn e2e_sdk_files_sandbox_blacklist_control_apps_forwards_jdwp_flashd_and_d
     .await
     .unwrap();
     assert_eq!(
-        flash.flashed_partitions.lock().unwrap().get("boot").map(Vec::as_slice),
+        flash
+            .flashed_partitions
+            .lock()
+            .unwrap()
+            .get("boot")
+            .map(Vec::as_slice),
         Some(b"BOOT_IMAGE_BYTES".as_slice())
     );
 
@@ -807,7 +876,9 @@ async fn e2e_sdk_files_sandbox_blacklist_control_apps_forwards_jdwp_flashd_and_d
 
     // H. Serverless DirectSession SDK + live track-jpid (-a / -p) streaming over wire
     let kp = load_or_generate_session_keypair(Some(ensure_isolated_home())).unwrap();
-    let direct = DirectSession::connect_tcp(&d_key, Some(kp.clone())).await.unwrap();
+    let direct = DirectSession::connect_tcp(&d_key, Some(kp.clone()))
+        .await
+        .unwrap();
     assert!(direct
         .shell("echo direct_sdk_ok")
         .await
@@ -848,7 +919,7 @@ async fn e2e_sdk_files_sandbox_blacklist_control_apps_forwards_jdwp_flashd_and_d
     #[cfg(unix)]
     {
         let jpids = direct.list_jdwp().await.unwrap();
-        assert_eq!(jpids, vec!["1001".to_string()]);
+        assert_eq!(jpids, vec!["1001".to_string(), "1002".to_string()]);
 
         // Live wire verification of `track-jpid -a` and `track-jpid -p`
         let tp = TcpSessionTransport::connect(&d_key).await.unwrap();
@@ -873,8 +944,14 @@ async fn e2e_sdk_files_sandbox_blacklist_control_apps_forwards_jdwp_flashd_and_d
             ChannelPacket::Raw(b) => String::from_utf8_lossy(&b).into_owned(),
             other => panic!("unexpected track-jpid -a packet: {other:?}"),
         };
-        assert!(text_a.contains("1001 com.dbg.app debug"), "text_a={text_a:?}");
-        assert!(text_a.contains("1002 com.rel.app release"), "text_a={text_a:?}");
+        assert!(
+            text_a.contains("1001 com.dbg.app debug"),
+            "text_a={text_a:?}"
+        );
+        assert!(
+            text_a.contains("1002 com.rel.app release"),
+            "text_a={text_a:?}"
+        );
         sess.unregister_channel(11, true);
 
         let mut rx_p = sess

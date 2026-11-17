@@ -2,6 +2,7 @@
 //! interactive shell terminal helpers, and flashd updater/flasher.
 
 pub mod app;
+pub mod bugreport;
 pub mod forward;
 pub mod shell;
 pub mod transfer;
@@ -9,10 +10,18 @@ pub mod updater;
 
 use hdc_proto::constants::SANDBOX_ROOT_DIR;
 use hdc_proto::enums::MessageLevel;
-use std::path::PathBuf;
+use hdc_proto::serial_struct::FileMode;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+
+/// Platform hook used by `-m` (`CMD_FILE_MODE` / `CMD_DIR_MODE`) transfers to apply
+/// metadata that the standard library cannot express (SELinux labels on device).
+/// The default implementation is a no-op; device builds inject a backend.
+pub trait FileModeHook: Send + Sync {
+    fn apply(&self, path: &Path, mode: &FileMode);
+}
 
 /// Events emitted by a running task back to its owning session or channel dispatcher.
 #[derive(Debug, Clone)]
@@ -41,6 +50,11 @@ pub struct TaskContext {
     pub channel_task: bool,
     pub sandbox_root_dir: PathBuf,
     pub forward_listen_ip: String,
+    /// Optional `-m` metadata hook (SELinux on device, mock in tests).
+    pub file_mode_hook: Option<Arc<dyn FileModeHook>>,
+    /// Cooperative cancellation. `session`/`client` should set this from the channel lifecycle
+    /// so long transfers stop promptly on client disconnect/Ctrl-C.
+    pub cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     pub queued_packages: Option<Arc<AtomicUsize>>,
     pub event_tx: mpsc::UnboundedSender<TaskEvent>,
 }
@@ -60,6 +74,8 @@ impl TaskContext {
             channel_task: false,
             sandbox_root_dir: PathBuf::from(SANDBOX_ROOT_DIR),
             forward_listen_ip: "::ffff:127.0.0.1".to_string(),
+            file_mode_hook: None,
+            cancel_rx: None,
             queued_packages: None,
             event_tx,
         }
@@ -88,6 +104,25 @@ impl TaskContext {
 
     pub fn finish(&self) {
         let _ = self.event_tx.send(TaskEvent::Finished);
+    }
+
+    /// Cooperative cancellation check for long-running transfer/install loops.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+}
+
+/// Releases one in-flight packet slot on the shared channel counter.
+///
+/// The event channel is unbounded, so a slot is free as soon as `send_peer` has enqueued the
+/// frame. Tasks must call this after every successful enqueue to avoid the historical
+/// 64-packet deadlock (`transfer.cpp` decrements in the channel write callback).
+pub fn release_packet_slot(ctx: &TaskContext) {
+    if let Some(ref queued) = ctx.queued_packages {
+        use std::sync::atomic::Ordering;
+        if queued.load(Ordering::Relaxed) > 0 {
+            let _ = queued.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 

@@ -9,7 +9,9 @@ use hdc_proto::constants::{HDC_HOST_DAEMON_BUF_SEPARATOR, RSA_KEY_BITS, RSA_LEGA
 use pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey};
 use pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey, LineEnding};
 use rand::rngs::OsRng;
-use rsa::pss::{Signature as PssSignature, SigningKey as PssSigningKey, VerifyingKey as PssVerifyingKey};
+use rsa::pss::{
+    Signature as PssSignature, SigningKey as PssSigningKey, VerifyingKey as PssVerifyingKey,
+};
 use rsa::signature::{RandomizedSigner, SignatureEncoding, Verifier};
 use rsa::traits::PublicKeyParts;
 use rsa::{BigUint, Oaep, Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};

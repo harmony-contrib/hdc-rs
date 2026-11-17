@@ -73,6 +73,76 @@ impl SystemPropertyProvider for MemoryPropertyStore {
     }
 }
 
+/// Real device property store backed by `param get`/`param set`
+/// (`SystemDepend::GetDevItem`/`SetDevItem`) with a local override cache.
+///
+/// On a host OS (or when `param` is unavailable) reads return `None`, so callers
+/// fall back to their host/test defaults rather than inheriting device-only values.
+#[derive(Debug, Default)]
+pub struct SystemPropertyStore {
+    local: Mutex<HashMap<String, String>>,
+}
+
+impl SystemPropertyStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SystemPropertyProvider for SystemPropertyStore {
+    fn get_prop(&self, key: &str) -> Option<String> {
+        if let Some(value) = self.local.lock().ok()?.get(key).cloned() {
+            return Some(value);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let output = std::process::Command::new("param")
+                .args(["get", key])
+                .output()
+                .ok()?;
+            if output.status.success() {
+                let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if let Ok(mut guard) = self.local.lock() {
+                    guard.insert(key.to_string(), value.clone());
+                }
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn set_prop(&self, key: &str, value: &str) -> bool {
+        let _ = self.local.lock().map(|mut g| {
+            g.insert(key.to_string(), value.to_string());
+        });
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("param")
+                .args(["set", key, value])
+                .output();
+        }
+        true
+    }
+}
+
+/// True when the process is running on an OpenHarmony device profile.
+pub fn is_device_profile() -> bool {
+    cfg!(target_os = "linux")
+        && (PathBuf::from("/data/service/el1/public").exists()
+            || PathBuf::from("/system/bin/param").exists()
+            || std::env::var_os("HDC_RS_DEVICE_PROFILE").is_some())
+}
+
+/// Chooses the real device property store on OpenHarmony, otherwise the safe host
+/// simulation store (tests/desktop keep working without a property service).
+pub fn default_property_store() -> Arc<dyn SystemPropertyProvider> {
+    if is_device_profile() {
+        Arc::new(SystemPropertyStore::new())
+    } else {
+        Arc::new(MemoryPropertyStore::new())
+    }
+}
+
 /// Interactive confirmation provider (`PostUIConfirm` / `hdcd_user_permit` equivalent).
 pub trait AuthConfirmProvider: Send + Sync {
     fn confirm<'a>(&'a self, hostname: &'a str, pubkey_pem: &'a str) -> BoxFuture<'a, UserPermit>;
@@ -109,7 +179,11 @@ impl AuthConfirmProvider for StaticAuthConfirm {
 
 /// Application installation/uninstallation executor (`bm install` / `bm uninstall`).
 pub trait BmExecutor: Send + Sync {
-    fn install<'a>(&'a self, options: &'a str, package_path: &'a str) -> BoxFuture<'a, (i32, String)>;
+    fn install<'a>(
+        &'a self,
+        options: &'a str,
+        package_path: &'a str,
+    ) -> BoxFuture<'a, (i32, String)>;
     fn uninstall<'a>(
         &'a self,
         options: &'a str,
@@ -186,20 +260,28 @@ impl BmExecutor for SystemOrSimBmExecutor {
     }
 }
 
-async fn run_bm_cli(sub: &str, opts: &str, req_flag: &str, target: &str) -> (i32, String) {
+/// Builds the `bm` argv, injecting the implicit target flag only when the caller's
+/// options do not already select it (`PackageShell`, `daemon_app.cpp:201-210`).
+///
+/// Install suppresses `-p` only; uninstall suppresses `-n` only. Other option
+/// letters (`-s`, `-k`, `-u`, `-m`, `-v`, ...) never suppress the implicit flag.
+fn build_bm_argv(sub: &str, opts: &str, implicit_flag: &str, target: &str) -> Vec<String> {
+    let parts: Vec<&str> = opts.split_whitespace().collect();
+    let has_implicit = parts.contains(&implicit_flag);
+    let mut args = Vec::with_capacity(parts.len() + 3);
+    args.push(sub.to_string());
+    args.extend(parts.into_iter().map(str::to_string));
+    if !has_implicit {
+        args.push(implicit_flag.to_string());
+    }
+    args.push(target.to_string());
+    args
+}
+
+async fn run_bm_cli(sub: &str, opts: &str, implicit_flag: &str, target: &str) -> (i32, String) {
+    let argv = build_bm_argv(sub, opts, implicit_flag, target);
     let mut cmd = tokio::process::Command::new("/system/bin/bm");
-    cmd.arg(sub);
-    let mut has_flag = false;
-    for part in opts.split_whitespace() {
-        if part == "-p" || part == "-s" || part == "-n" {
-            has_flag = true;
-        }
-        cmd.arg(part);
-    }
-    if !has_flag {
-        cmd.arg(req_flag);
-    }
-    cmd.arg(target);
+    cmd.args(&argv[1..]);
     match cmd.output().await {
         Ok(out) => {
             let code = out.status.code().unwrap_or(1);
@@ -215,7 +297,11 @@ async fn run_bm_cli(sub: &str, opts: &str, req_flag: &str, target: &str) -> (i32
 
 /// Partition flashing / updater backend (`CMD_FLASHD_*`).
 pub trait FlashBackend: Send + Sync {
-    fn update_package<'a>(&'a self, data: &'a [u8], filename: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn update_package<'a>(
+        &'a self,
+        data: &'a [u8],
+        filename: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>>;
     fn flash_partition<'a>(
         &'a self,
         partition: &'a str,
@@ -283,5 +369,48 @@ impl FlashBackend for MemoryFlashBackend {
             self.formatted_partitions.lock().unwrap().push((part, fs));
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_bm_argv;
+
+    fn joined(args: &[String]) -> String {
+        args.join(" ")
+    }
+
+    #[test]
+    fn uninstall_only_n_suppresses_implicit_n() {
+        // `-n` already present: no duplicate.
+        assert_eq!(
+            joined(&build_bm_argv("uninstall", "-n", "-n", "com.x")),
+            "uninstall -n com.x"
+        );
+        // Everything else keeps the implicit `-n`.
+        for opts in ["-s", "-k", "-u 100", "-m entry", "-v 10001"] {
+            assert_eq!(
+                joined(&build_bm_argv("uninstall", opts, "-n", "com.x")),
+                format!("uninstall {opts} -n com.x")
+            );
+        }
+        assert_eq!(
+            joined(&build_bm_argv("uninstall", "", "-n", "com.x")),
+            "uninstall -n com.x"
+        );
+    }
+
+    #[test]
+    fn install_only_p_suppresses_implicit_p() {
+        assert_eq!(
+            joined(&build_bm_argv("install", "-p", "-p", "x.hap")),
+            "install -p x.hap"
+        );
+        for opts in ["-s", "-k", "-u 100", "-m entry", "-v 10001", "-n foo"] {
+            assert_eq!(
+                joined(&build_bm_argv("install", opts, "-p", "x.hap")),
+                format!("install {opts} -p x.hap")
+            );
+        }
     }
 }

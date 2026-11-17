@@ -46,14 +46,17 @@ impl JdwpProcessRegistrar {
 
     /// Receives one passed file descriptor (`SCM_RIGHTS`) and companion payload bytes from daemon.
     #[cfg(unix)]
-    pub fn recv_debugger_fd(sock: &std::os::unix::net::UnixStream) -> Result<(Vec<u8>, std::os::unix::io::OwnedFd)> {
+    pub fn recv_debugger_fd(
+        sock: &std::os::unix::net::UnixStream,
+    ) -> Result<(Vec<u8>, std::os::unix::io::OwnedFd)> {
         use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
         let mut data_buf = [0u8; 512];
         let mut iov = libc::iovec {
             iov_base: data_buf.as_mut_ptr().cast(),
             iov_len: data_buf.len(),
         };
-        let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize };
+        let cmsg_space =
+            unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) as usize };
         let mut cbuf = vec![0u8; cmsg_space];
 
         // SAFETY: valid msghdr for single SCM_RIGHTS fd receipt.
@@ -165,7 +168,9 @@ impl UserPermitClient {
         props.set_prop("persist.hdc.daemon.auth_result", val)
     }
 
-    pub fn read_prompt_info(props: &dyn SystemPropertyProvider) -> (Option<String>, Option<String>) {
+    pub fn read_prompt_info(
+        props: &dyn SystemPropertyProvider,
+    ) -> (Option<String>, Option<String>) {
         (
             props.get_prop("persist.hdc.client.hostname"),
             props.get_prop("persist.hdc.client.pubkey_sha256"),
@@ -232,7 +237,10 @@ mod tests {
         assert_eq!(dec.body, b"secret-token");
 
         let props = MemoryPropertyStore::new();
-        assert!(UserPermitClient::submit_decision(&props, UserPermit::AllowForever));
+        assert!(UserPermitClient::submit_decision(
+            &props,
+            UserPermit::AllowForever
+        ));
         assert_eq!(
             props.get_prop("persist.hdc.daemon.auth_result").as_deref(),
             Some("auth_result:2")

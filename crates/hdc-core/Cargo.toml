@@ -9,6 +9,11 @@ keywords = ["openharmony", "harmonyos", "hdc", "adb", "sdk"]
 categories = ["development-tools::debugging", "api-bindings"]
 description = "Core host engine and third-party Rust SDK for OpenHarmony Device Connector (HDC)"
 
+[features]
+default = []
+# OHOS build guards (e.g. SERVICE_KILL_TAG banner). Desktop builds leave this off.
+ohos = []
+
 [dependencies]
 hdc-proto.workspace = true
 bytes.workspace = true
@@ -36,6 +41,7 @@ tar.workspace = true
 dirs.workspace = true
 log.workspace = true
 nusb.workspace = true
+socket2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

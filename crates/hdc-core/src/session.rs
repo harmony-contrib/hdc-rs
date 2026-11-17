@@ -7,6 +7,7 @@ use crate::crypto::{
     sign_token_legacy_pkcs1v15, sign_token_pss_sha512, SessionKeyPair, Tls13PskClient,
 };
 use crate::tasks::app::AppTask;
+use crate::tasks::bugreport::BugreportTask;
 use crate::tasks::forward::ForwardTask;
 use crate::tasks::transfer::TransferTask;
 use crate::tasks::updater::UpdaterTask;
@@ -19,9 +20,9 @@ use hdc_proto::serial_struct::{HeartbeatMsg, SerialStruct, SessionHandShake};
 use hdc_proto::tlv::StringTlvMap;
 use hdc_proto::SessionFrame;
 use rand::Rng;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -271,19 +272,18 @@ impl HdcSessionHandle {
     }
 }
 
-enum HostTaskHandle {
-    Transfer(mpsc::UnboundedSender<(u16, Vec<u8>)>),
-    App(mpsc::UnboundedSender<(u16, Vec<u8>)>),
-    Forward(mpsc::UnboundedSender<(u16, Vec<u8>)>),
-    Updater(mpsc::UnboundedSender<(u16, Vec<u8>)>),
+struct HostTaskHandle {
+    cmd_tx: mpsc::UnboundedSender<(u16, Vec<u8>)>,
+    cancel_tx: watch::Sender<bool>,
 }
 
 impl HostTaskHandle {
     fn dispatch(&self, cmd: u16, payload: Vec<u8>) {
-        let tx = match self {
-            Self::Transfer(tx) | Self::App(tx) | Self::Forward(tx) | Self::Updater(tx) => tx,
-        };
-        let _ = tx.send((cmd, payload));
+        let _ = self.cmd_tx.send((cmd, payload));
+    }
+
+    fn cancel(&self) {
+        let _ = self.cancel_tx.send(true);
     }
 }
 
@@ -301,6 +301,11 @@ pub struct SessionConfig {
     pub keypair: Option<SessionKeyPair>,
     pub permit_checker: Option<Arc<dyn HostPermitChecker>>,
     pub on_disconnect: Option<Arc<dyn Fn(u32, String) + Send + Sync>>,
+    /// `check device` mode: suppress the handshake version field (`session.cpp:1317-1325`).
+    pub is_check: bool,
+    /// Receives daemon key-load / auth setup failures so the server can surface `[E000005]`
+    /// through `hdc start` (`server.cpp:590-595`).
+    pub handshake_error_sink: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 impl SessionConfig {
@@ -313,7 +318,50 @@ impl SessionConfig {
             keypair,
             permit_checker: None,
             on_disconnect: None,
+            is_check: false,
+            handshake_error_sink: None,
         })
+    }
+}
+
+/// Tracks session ids currently owned by a live host session so random allocation cannot
+/// collide (`HdcSessionBase::GetSessionPseudoUid` in `session.cpp:449-457`).
+fn live_session_ids() -> &'static Mutex<HashSet<u32>> {
+    static LIVE_IDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    LIVE_IDS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Allocates a random session id not used by any live session and reserves it.
+pub fn allocate_session_id() -> u32 {
+    let mut ids = live_session_ids().lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let id: u32 = rand::thread_rng().gen_range(1..u32::MAX);
+        if ids.insert(id) {
+            return id;
+        }
+    }
+}
+
+pub(crate) fn release_session_id(id: u32) {
+    if let Ok(mut ids) = live_session_ids().lock() {
+        ids.remove(&id);
+    }
+}
+
+/// True when a handshake failure came from loading/decrypting the host key material.
+pub(crate) fn is_key_or_auth_failure(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("keypair unavailable")
+        || lower.contains("load public key")
+        || lower.contains("decrypt psk")
+        || lower.contains("host keypair")
+}
+
+fn report_handshake_failure(cfg: &SessionConfig, msg: &str) {
+    if is_key_or_auth_failure(msg) {
+        if let Some(ref sink) = cfg.handshake_error_sink {
+            sink(msg.to_string());
+        }
     }
 }
 
@@ -323,7 +371,18 @@ pub fn spawn_host_session(
     transport: Box<dyn SessionTransport>,
     cfg: SessionConfig,
 ) -> HdcSessionHandle {
-    let session_id: u32 = rand::thread_rng().gen_range(1..u32::MAX);
+    let session_id = allocate_session_id();
+    spawn_host_session_with_id(connect_key, transport, cfg, session_id)
+}
+
+/// Spawns a host session with a caller-selected id (allocated via [`allocate_session_id`]).
+/// The id is released automatically when the session ends.
+pub fn spawn_host_session_with_id(
+    connect_key: String,
+    transport: Box<dyn SessionTransport>,
+    cfg: SessionConfig,
+    session_id: u32,
+) -> HdcSessionHandle {
     let conn_type = transport.conn_type();
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
     let meta = Arc::new(RwLock::new(DaemonMeta::new(
@@ -364,6 +423,7 @@ struct HandshakeState {
     conn_type: ConnType,
     encrypt_tcp: bool,
     heartbeat_enabled: bool,
+    is_check: bool,
     verify_type: AuthVerifyType,
     peer_supports_encrypt: bool,
     pending_tls: Option<Tls13PskClient>,
@@ -396,7 +456,12 @@ impl HandshakeState {
             session_id: self.session_id,
             connect_key: self.connect_key.clone(),
             buf: tlv.encode(),
-            version: get_version_with_hash(),
+            // `check device` handshakes omit the version (`session.cpp:1317-1325`).
+            version: if self.is_check {
+                String::new()
+            } else {
+                get_version_with_hash()
+            },
         };
         SessionFrame {
             channel_id: 0,
@@ -420,6 +485,7 @@ async fn run_host_session_loop(
 ) {
     let keypair = cfg
         .keypair
+        .clone()
         .or_else(|| load_or_generate_session_keypair(None).ok());
     let mut hs_state = HandshakeState {
         session_id,
@@ -427,6 +493,7 @@ async fn run_host_session_loop(
         conn_type: transport.conn_type(),
         encrypt_tcp: cfg.env.encrypt_tcp,
         heartbeat_enabled: cfg.env.heartbeat_enabled,
+        is_check: cfg.is_check,
         verify_type: AuthVerifyType::RsaEncrypt,
         peer_supports_encrypt: false,
         pending_tls: None,
@@ -439,8 +506,10 @@ async fn run_host_session_loop(
             m.conn_status = ConnStatus::Offline;
             m.fault_info = msg.clone();
         }
-        let _ = hs_tx.send(HandshakeOutcome::Failed(msg));
+        let _ = hs_tx.send(HandshakeOutcome::Failed(msg.clone()));
+        report_handshake_failure(&cfg, &msg);
         alive.store(false, Ordering::Relaxed);
+        release_session_id(session_id);
         return;
     }
 
@@ -477,6 +546,7 @@ async fn run_host_session_loop(
                                         m.conn_status = ConnStatus::Offline;
                                         m.fault_info = err_msg.clone();
                                     }
+                                    report_handshake_failure(&cfg, &err_msg);
                                     let _ = hs_tx.send(HandshakeOutcome::Failed(err_msg));
                                     break;
                                 }
@@ -503,12 +573,37 @@ async fn run_host_session_loop(
                         }
                         break;
                     }
+                    Err(HdcError::TlsRecordPending) => {
+                        // The daemon skipped the plaintext NewSessionTicket flight and sent
+                        // encrypted bytes directly after ClientFinished. Activate the pending
+                        // TLS record layer over the already-buffered bytes.
+                        let finished = hs_state
+                            .pending_tls
+                            .as_ref()
+                            .is_some_and(Tls13PskClient::is_finished);
+                        if let (true, Some(cli)) = (finished, hs_state.pending_tls.take()) {
+                            transport.enable_tls_client(cli);
+                            if let Ok(mut m) = meta.write() {
+                                m.tls_active = true;
+                            }
+                            continue;
+                        }
+                        let msg = "TLS record received before handshake completion".to_string();
+                        if let Ok(mut m) = meta.write() {
+                            m.fault_info = msg.clone();
+                        }
+                        if *hs_tx.borrow() == HandshakeOutcome::Pending {
+                            let _ = hs_tx.send(HandshakeOutcome::Failed(msg));
+                        }
+                        break;
+                    }
                     Err(e) => {
                         let msg = e.to_string();
                         if let Ok(mut m) = meta.write() {
                             m.fault_info = msg.clone();
                         }
                         if *hs_tx.borrow() == HandshakeOutcome::Pending {
+                            report_handshake_failure(&cfg, &msg);
                             let _ = hs_tx.send(HandshakeOutcome::Failed(msg));
                         }
                         break;
@@ -541,7 +636,9 @@ async fn run_host_session_loop(
                     }
                     SessionCtrl::UnregisterChannel { channel_id, close_remote } => {
                         channels.remove(&channel_id);
-                        tasks.remove(&channel_id);
+                        if let Some(t) = tasks.remove(&channel_id) {
+                            t.cancel();
+                        }
                         if close_remote {
                             let _ = transport
                                 .send_frame(&SessionFrame {
@@ -591,7 +688,9 @@ async fn run_host_session_loop(
                         }
                     }
                     SessionCtrl::StopTask { channel_id } => {
-                        tasks.remove(&channel_id);
+                        if let Some(t) = tasks.remove(&channel_id) {
+                            t.cancel();
+                        }
                         channels.remove(&channel_id);
                         let _ = transport
                             .send_frame(&SessionFrame {
@@ -675,7 +774,10 @@ async fn run_host_session_loop(
     }
 
     alive.store(false, Ordering::Relaxed);
-    tasks.clear();
+    release_session_id(session_id);
+    for (_, t) in tasks.drain() {
+        t.cancel();
+    }
     for (_, ch) in channels.drain() {
         if let Some(tx) = ch.tx {
             let _ = tx.send(ChannelPacket::Closed);
@@ -705,16 +807,11 @@ async fn handle_host_handshake(
     if hs.banner != HANDSHAKE_MESSAGE {
         return Err("handshake banner mismatch".to_string());
     }
-    let auth_type = AuthType::try_from(hs.auth_type)
-        .map_err(|v| format!("invalid authType {v}"))?;
+    let auth_type =
+        AuthType::try_from(hs.auth_type).map_err(|v| format!("invalid authType {v}"))?;
 
-    if state.conn_type == ConnType::Tcp
-        && state.encrypt_tcp
-        && auth_type == AuthType::Signature
-    {
-        return Err(
-            "reject plaintext auth-signature (downgrade), encryption required".to_string(),
-        );
+    if state.conn_type == ConnType::Tcp && state.encrypt_tcp && auth_type == AuthType::Signature {
+        return Err("reject plaintext auth-signature (downgrade), encryption required".to_string());
     }
 
     match auth_type {
@@ -748,8 +845,9 @@ async fn handle_host_handshake(
                 .as_ref()
                 .ok_or_else(|| "host keypair unavailable".to_string())?;
             let sig_b64 = match state.verify_type {
-                AuthVerifyType::Rsa3072Sha512 => sign_token_pss_sha512(&kp.private_key, &hs.buf)
-                    .map_err(|e| e.to_string())?,
+                AuthVerifyType::Rsa3072Sha512 => {
+                    sign_token_pss_sha512(&kp.private_key, &hs.buf).map_err(|e| e.to_string())?
+                }
                 _ => sign_token_legacy_pkcs1v15(&kp.private_key, &hs.buf)
                     .map_err(|e| e.to_string())?,
             };
@@ -1009,10 +1107,14 @@ fn spawn_host_task(
 
     let mut ctx = TaskContext::host_default(channel_id, session_id, is_stable_buf, ev_tx);
     ctx.forward_listen_ip = forward_listen_ip;
-    ctx.queued_packages = Some(Arc::new(AtomicUsize::new(0)));
+    // Bound-channel backpressure slot plus cooperative cancellation for client disconnect.
+    ctx.queued_packages = Some(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    ctx.cancel_rx = Some(cancel_rx);
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<(u16, Vec<u8>)>();
-    match HdcCommand::try_from_u16(first_cmd)? {
+    let kind = HdcCommand::try_from_u16(first_cmd)?;
+    match kind {
         HdcCommand::FileInit
         | HdcCommand::FileCheck
         | HdcCommand::FileBegin
@@ -1029,7 +1131,6 @@ fn spawn_host_task(
                 }
                 task.stop();
             });
-            Some(HostTaskHandle::Transfer(cmd_tx))
         }
         HdcCommand::AppInit
         | HdcCommand::AppCheck
@@ -1047,7 +1148,6 @@ fn spawn_host_task(
                 }
                 task.stop();
             });
-            Some(HostTaskHandle::App(cmd_tx))
         }
         HdcCommand::ForwardInit
         | HdcCommand::ForwardCheck
@@ -1065,7 +1165,17 @@ fn spawn_host_task(
                 }
                 task.stop();
             });
-            Some(HostTaskHandle::Forward(cmd_tx))
+        }
+        HdcCommand::UnityBugreportInit | HdcCommand::UnityBugreportData => {
+            let mut task = BugreportTask::new(ctx);
+            tokio::spawn(async move {
+                while let Some((c, p)) = cmd_rx.recv().await {
+                    if !task.command_dispatch(c, &p) {
+                        break;
+                    }
+                }
+                task.stop();
+            });
         }
         HdcCommand::FlashdUpdateInit
         | HdcCommand::FlashdFlashInit
@@ -1084,18 +1194,94 @@ fn spawn_host_task(
                     }
                 }
             });
-            Some(HostTaskHandle::Updater(cmd_tx))
         }
-        _ => None,
+        _ => return None,
+    };
+    Some(HostTaskHandle { cmd_tx, cancel_tx })
+}
+
+/// Mirrors `HdcSessionBase::GetOs()` (`session.cpp:1773-1786`): `win` / `mac` / `oh` / `linux`.
+fn os_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "win"
+    } else if cfg!(feature = "ohos") {
+        "oh"
+    } else if cfg!(target_os = "macos") {
+        "mac"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        ""
     }
 }
 
-fn os_name() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "mac"
-    } else if cfg!(target_os = "windows") {
-        "windows"
-    } else {
-        "linux"
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_are_unique_and_released() {
+        let a = allocate_session_id();
+        let b = allocate_session_id();
+        assert_ne!(a, b);
+        release_session_id(a);
+        // Id `a` is free again; allocation may or may not pick it, but must stay unique.
+        let c = allocate_session_id();
+        assert_ne!(c, b);
+        release_session_id(b);
+        release_session_id(c);
+    }
+
+    #[test]
+    fn os_feature_matches_upstream_get_os() {
+        let expected = if cfg!(target_os = "windows") {
+            "win"
+        } else if cfg!(feature = "ohos") {
+            "oh"
+        } else if cfg!(target_os = "macos") {
+            "mac"
+        } else if cfg!(target_os = "linux") {
+            "linux"
+        } else {
+            ""
+        };
+        assert_eq!(os_name(), expected);
+        assert_ne!(os_name(), "windows");
+    }
+
+    #[test]
+    fn check_mode_suppresses_handshake_version() {
+        let state = HandshakeState {
+            session_id: 7,
+            connect_key: "key".to_string(),
+            conn_type: ConnType::Tcp,
+            encrypt_tcp: false,
+            heartbeat_enabled: false,
+            is_check: true,
+            verify_type: AuthVerifyType::RsaEncrypt,
+            peer_supports_encrypt: false,
+            pending_tls: None,
+            keypair: None,
+        };
+        let frame = state.initial_hello();
+        let hs = SessionHandShake::decode_from(&frame.payload).unwrap();
+        assert!(hs.version.is_empty());
+
+        let normal = HandshakeState {
+            is_check: false,
+            ..state
+        };
+        let hs = SessionHandShake::decode_from(&normal.initial_hello().payload).unwrap();
+        assert!(!hs.version.is_empty());
+    }
+
+    #[tokio::test]
+    async fn task_handle_cancel_signals_cooperative_token() {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let handle = HostTaskHandle { cmd_tx, cancel_tx };
+        assert!(!*cancel_rx.borrow());
+        handle.cancel();
+        assert!(*cancel_rx.borrow());
     }
 }

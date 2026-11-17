@@ -4,11 +4,11 @@
 
 use super::{BoxFuture, SessionTransport};
 use crate::{HdcError, Result};
-use hdc_proto::constants::{UART_DEFAULT_BAUD, UART_DAEMON_BAUD};
+use hdc_proto::constants::{UART_DAEMON_BAUD, UART_DEFAULT_BAUD};
 use hdc_proto::enums::uart_option;
 use hdc_proto::headers::{UartHead, UART_HEAD_SIZE};
 use hdc_proto::{ConnType, SessionFrame};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex};
@@ -180,7 +180,9 @@ impl AsyncByteDuplex for MockSerialWire {
     fn write_bytes<'a>(&'a mut self, data: &'a [u8]) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             self.write_count += 1;
-            if self.drop_every_nth_write > 0 && self.write_count.is_multiple_of(self.drop_every_nth_write) {
+            if self.drop_every_nth_write > 0
+                && self.write_count.is_multiple_of(self.drop_every_nth_write)
+            {
                 // Simulate UART line drop without failing local write!
                 return Ok(());
             }
@@ -214,10 +216,9 @@ pub struct UartLinkTransport<W: AsyncByteDuplex> {
     wire: W,
     session_id: u32,
     next_tx_pkg_idx: u32,
-    last_rx_pkg_idx: u32,
+    last_dispatched_pkg_idx: u32,
     wire_buf: Vec<u8>,
     session_buf: Vec<u8>,
-    out_of_order: BTreeMap<u32, (u16, Vec<u8>)>,
     ack_timeout: Duration,
 }
 
@@ -227,10 +228,9 @@ impl<W: AsyncByteDuplex> UartLinkTransport<W> {
             wire,
             session_id,
             next_tx_pkg_idx: 0,
-            last_rx_pkg_idx: 0,
+            last_dispatched_pkg_idx: 0,
             wire_buf: Vec::new(),
             session_buf: Vec::new(),
-            out_of_order: BTreeMap::new(),
             ack_timeout: Duration::from_millis(UART_ACK_TIMEOUT_MS),
         }
     }
@@ -267,7 +267,9 @@ impl<W: AsyncByteDuplex> UartLinkTransport<W> {
                             };
                             if actual_sum != head.data_checksum {
                                 self.wire_buf.drain(..total);
-                                return Err(HdcError::Uart("UART payload checksum mismatch".to_string()));
+                                return Err(HdcError::Uart(
+                                    "UART payload checksum mismatch".to_string(),
+                                ));
                             }
                             self.wire_buf.drain(..total);
                             return Ok(Some((head, payload)));
@@ -288,21 +290,36 @@ impl<W: AsyncByteDuplex> UartLinkTransport<W> {
         }
     }
 
+    fn reset_session_state(&mut self) {
+        self.session_buf.clear();
+        self.wire_buf.clear();
+        self.last_dispatched_pkg_idx = 0;
+    }
+
     async fn handle_rx_packet(&mut self, head: UartHead, payload: Vec<u8>) -> Result<()> {
         if (head.option & uart_option::ACK) != 0 {
             return Ok(());
         }
+        // Host-requested reset: upstream returns `ERR_IO_SOFT_RESET` before ACKing
+        // (`uart.cpp:862-868`).
+        if (head.option & uart_option::RESET) != 0 {
+            self.reset_session_state();
+            return Ok(());
+        }
         let ack = UartHead::ack(head.session_id, head.package_index);
         self.wire.write_bytes(&ack).await?;
-        if head.package_index > self.last_rx_pkg_idx {
-            self.out_of_order
-                .insert(head.package_index, (head.option, payload));
-            while let Some((opt, data)) = self.out_of_order.remove(&(self.last_rx_pkg_idx + 1)) {
-                self.last_rx_pkg_idx += 1;
-                self.session_buf.extend_from_slice(&data);
-                let _ = opt;
-            }
+        // Peer could not recover; free/reset the session (`uart.cpp:870-876`).
+        if (head.option & uart_option::FREE) != 0 {
+            self.reset_session_state();
+            return Ok(());
         }
+        // Last-dispatched index rule: ACK duplicates but do not deliver them again
+        // (`DispatchPackageData`, `uart.cpp:453-461`).
+        if head.package_index == self.last_dispatched_pkg_idx {
+            return Ok(());
+        }
+        self.last_dispatched_pkg_idx = head.package_index;
+        self.session_buf.extend_from_slice(&payload);
         Ok(())
     }
 
@@ -364,6 +381,22 @@ impl<W: AsyncByteDuplex> SessionTransport for UartLinkTransport<W> {
         ConnType::Serial
     }
 
+    /// Sends a head-only `PKG_OPTION_RESET` packet (`HdcHostUART::SendUartSoftReset`,
+    /// `host_uart.cpp:798-803`; `uart.cpp:857-885`).
+    fn send_reset<'a>(&'a mut self, session_id: u32) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let mut head = UartHead {
+                option: uart_option::RESET,
+                session_id,
+                data_size: UART_HEAD_SIZE as u32,
+                ..Default::default()
+            };
+            let raw = head.encode_with_checksums(&[]);
+            self.wire.write_bytes(&raw).await?;
+            Ok(())
+        })
+    }
+
     fn send_frame<'a>(&'a mut self, frame: &'a SessionFrame) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let encoded = frame.encode();
@@ -421,6 +454,58 @@ mod tests {
         assert!(is_uart_connect_key("COM5,921600"));
         assert!(is_uart_connect_key("/dev/ttyUSB0"));
         assert!(!is_uart_connect_key("127.0.0.1:8710"));
+    }
+
+    #[tokio::test]
+    async fn uart_soft_reset_packet() {
+        let (wire_host, wire_daemon) = MockSerialWire::pair(0, 0);
+        let mut host = UartLinkTransport::new(wire_host, 55);
+        let mut daemon = UartLinkTransport::new(wire_daemon, 55);
+        host.send_reset(55).await.unwrap();
+        let (head, payload) = daemon.read_one_uart_packet().await.unwrap().unwrap();
+        assert_ne!(head.option & uart_option::RESET, 0);
+        assert!(payload.is_empty());
+    }
+
+    #[tokio::test]
+    async fn uart_duplicate_package_is_acked_but_not_redispatched() {
+        let (mut wire_host, wire_daemon) = MockSerialWire::pair(0, 0);
+        let mut daemon = UartLinkTransport::new(wire_daemon, 9);
+        let frame = SessionFrame {
+            channel_id: 3,
+            command: 42,
+            payload: b"payload".to_vec(),
+        };
+        let encoded = frame.encode();
+        let mut head = UartHead {
+            option: uart_option::TAIL,
+            session_id: 9,
+            package_index: 1,
+            ..Default::default()
+        };
+        let raw = head.encode_with_checksums(&encoded);
+        let mut packet = raw.to_vec();
+        packet.extend_from_slice(&encoded);
+
+        // Two copies with the same package index: one delivery, duplicate suppressed.
+        wire_host.write_bytes(&packet).await.unwrap();
+        wire_host.write_bytes(&packet).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(1), daemon.recv_frame())
+            .await
+            .expect("first delivery timed out")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first, frame);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), daemon.recv_frame())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn default_baud_comes_from_proto_constants() {
+        assert_eq!(default_host_uart_baud(), UART_DEFAULT_BAUD);
     }
 
     #[tokio::test]

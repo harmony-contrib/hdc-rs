@@ -3,8 +3,8 @@
 use hdc_proto::constants::{
     DEFAULT_PORT, DEFAULT_SERVER_ADDR, DEFAULT_SERVER_ADDR_IP, ENV_ENCRYPT_CHANNEL,
     ENV_SERVER_CMD_LOG, ENV_SERVER_HEARTBEAT, ENV_SERVER_LOG, ENV_SERVER_LOG_LIMIT,
-    ENV_SERVER_PORT, ENV_SUBSERVER_LOG_FILE, IPV4_MAPPING_PREFIX, MAX_CONNECTKEY_SIZE,
-    MAX_IP_PORT, MAX_LOG_FILE_COUNT, UDS_STR,
+    ENV_SERVER_PORT, ENV_SUBSERVER_LOG_FILE, IPV4_MAPPING_PREFIX, MAX_CONNECTKEY_SIZE, MAX_IP_PORT,
+    MAX_LOG_FILE_COUNT, UDS_STR,
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
@@ -59,7 +59,7 @@ impl EnvConfig {
         let heartbeat_enabled = !matches!(std::env::var(ENV_SERVER_HEARTBEAT), Ok(v) if v == "1");
         let encrypt_tcp = matches!(std::env::var(ENV_ENCRYPT_CHANNEL), Ok(v) if v == "1");
         let cmd_record = matches!(std::env::var(ENV_SERVER_CMD_LOG), Ok(v) if v == "1");
-        let log_level = parse_log_level_env().unwrap_or(LogLevel::Debug);
+        let log_level = log_level_from_env().unwrap_or(LogLevel::Debug);
         let log_file_limit = parse_log_limit_env().unwrap_or(MAX_LOG_FILE_COUNT);
         let subserver_log_file_limit = parse_subserver_log_limit_env();
         let server_port_raw = std::env::var(ENV_SERVER_PORT).ok();
@@ -75,12 +75,14 @@ impl EnvConfig {
     }
 }
 
-fn parse_log_level_env() -> Option<LogLevel> {
+/// Parses `OHOS_HDC_LOG_LEVEL` matching `Base::GetLogLevelByEnv` (`base.cpp:84-111`):
+/// an empty value means `Off`; more than one character or a non-digit is ignored.
+pub fn log_level_from_env() -> Option<LogLevel> {
     let val = std::env::var(ENV_SERVER_LOG).ok()?;
-    if val.len() != 1 || !val.bytes().all(|b| b.is_ascii_digit()) {
+    if val.len() > 1 || !val.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let n: u8 = val.parse().ok()?;
+    let n: u8 = val.parse().unwrap_or(0);
     LogLevel::from_u8(n)
 }
 
@@ -117,7 +119,14 @@ pub fn init_server_addr_from_env(env_val: Option<&str>) -> Result<String, String
             "OHOS_HDC_SERVER_PORT {env} is not in (0, 65535] range"
         ));
     }
-    if env.is_empty() || !env.bytes().all(|b| b.is_ascii_digit()) {
+    // `atoi("") == 0` in `InitServerAddr`, so an empty value falls through to the
+    // range check rather than the "not digit" branch.
+    if env.is_empty() {
+        return Err(format!(
+            "OHOS_HDC_SERVER_PORT {env} is not in (0, 65535] range"
+        ));
+    }
+    if !env.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("OHOS_HDC_SERVER_PORT {env} is not digit"));
     }
     let port: u32 = env.parse().unwrap_or(0);
@@ -175,11 +184,14 @@ impl Default for RuntimeConfig {
 /// `FormatServerListenString` in `src/host/main.cpp:306-368`.
 pub fn format_server_listen_string(input: &str) -> Result<String, String> {
     if input.is_empty() {
-        return Err("The port-string's length must in [1, 5]".to_string());
+        return Err("The port-string's length must be in [1, 5]".to_string());
     }
     if input.len() > "0000::0000:0000:0000:0000%interfacename:65535".len() {
         return Err("Unknown content of parament '-s'".to_string());
     }
+    // `UDS_STR` is special-cased only for OHOS; on desktop targets it falls through
+    // to port validation and prints `The port must be digit str:uds`.
+    #[cfg(feature = "ohos")]
     if input == UDS_STR {
         return Ok(UDS_STR.to_string());
     }
@@ -297,7 +309,10 @@ mod tests {
 
     #[test]
     fn env_port_validation_matches_cpp() {
-        assert_eq!(init_server_addr_from_env(None).unwrap(), "::ffff:127.0.0.1:8710");
+        assert_eq!(
+            init_server_addr_from_env(None).unwrap(),
+            "::ffff:127.0.0.1:8710"
+        );
         assert_eq!(
             init_server_addr_from_env(Some("18710")).unwrap(),
             "::ffff:127.0.0.1:18710"
