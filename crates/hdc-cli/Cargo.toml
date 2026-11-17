@@ -1,0 +1,39 @@
+[package]
+name = "hdc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["openharmony", "harmonyos", "hdc", "cli", "hdcd"]
+categories = ["command-line-utilities"]
+description = "OpenHarmony Device Connector (hdc / hdc-rs / hdcd) CLI & daemon binaries in pure Rust"
+
+[[bin]]
+name = "hdc"
+path = "src/main.rs"
+
+[[bin]]
+name = "hdc-rs"
+path = "src/bin/hdc_rs.rs"
+
+[[bin]]
+name = "hdcd"
+path = "src/bin/hdcd.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/{ name }-v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+pkg-fmt = "tgz"
+bin-dir = "{ bin }{ binary-ext }"
+
+[dependencies]
+hdc-proto.workspace = true
+hdc-core.workspace = true
+hdc-daemon.workspace = true
+tokio.workspace = true
+clap.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
