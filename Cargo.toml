@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hdc-proto",
+    "crates/hdc-core",
+    "crates/hdc-daemon",
+    "crates/hdc-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/harmony-contrib/hdc-rs"
+
+[workspace.dependencies]
+hdc-proto = { version = "0.1.0", path = "crates/hdc-proto" }
+hdc-core = { version = "0.1.0", path = "crates/hdc-core" }
+hdc-daemon = { version = "0.1.0", path = "crates/hdc-daemon" }
+
+bytes = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+
+# Pure-Rust cryptography (zero OpenSSL C dependency)
+rsa = { version = "0.9", features = ["sha2", "pem"] }
+pkcs8 = { version = "0.10", features = ["pem", "encryption", "std"] }
+pkcs1 = { version = "0.7", features = ["pem", "std"] }
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+aes-gcm = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+zeroize = "1"
+
+# Compression, archives, filesystem, logging, CLI
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
+flate2 = "1"
+tar = "0.4"
+dirs = "5"
+tempfile = "3"
+log = "0.4"
+env_logger = "0.11"
+clap = { version = "4", features = ["derive"] }
+
+# Pure-Rust cross-platform USB host transport
+nusb = "0.1"
+
+# Platform-specific system APIs
+libc = "0.2"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_Storage_FileSystem",
+    "Win32_Devices_Communication",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 2
+
+[profile.dev.package.rsa]
+opt-level = 2
