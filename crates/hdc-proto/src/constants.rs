@@ -17,6 +17,13 @@ pub const CMD_LOG_DIR_NAME: &str = "hdc_cmd";
 pub const CMD_LOG_FILE_TYPE: &str = ".log";
 pub const CMD_LOG_COMPRESS_FILE_NAME_PREFIX: &str = "hdc-cmd-";
 pub const CMD_LOG_COMPRESS_FILE_NAME_SUFFIX: &str = ".tgz";
+pub const LOG_FILE_NAME: &str = "hdc.log";
+pub const LOG_CACHE_NAME: &str = ".hdc.cache.log";
+pub const LOG_FILE_NAME_PREFIX: &str = "hdc-";
+pub const LOG_COMPRESS_SUFFIX: &str = ".log.tgz";
+pub const SUBSERVER_LOG_FILE_PREFIX: &str = "hdc-subserver-";
+pub const ENV_BACKGROUND_SERVER: &str = "OHOS_HDC_BACKGROUND_SERVER";
+pub const ENV_UDS_PATH_OVERRIDE: &str = "OHOS_HDC_UDS_PATH";
 pub const ENABLE_IO_CHECKSUM: bool = false;
 
 pub const IPV4_MAPPING_PREFIX: &str = "::ffff:";

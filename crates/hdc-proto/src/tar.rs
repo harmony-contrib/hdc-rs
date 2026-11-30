@@ -15,7 +15,7 @@ use crate::error_codes::check_path_traversal;
 use crate::{ProtoError, Result};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub const HEADER_LEN: usize = 512;
 pub const HEADER_NAME_LEN: usize = 100;
@@ -145,6 +145,22 @@ impl HdcTarHeader {
         TypeFlag::from(self.raw[156])
     }
 
+    pub fn set_link_name(&mut self, link_target: &str) -> bool {
+        let bytes = link_target.as_bytes();
+        if bytes.len() >= HEADER_NAME_LEN {
+            return false;
+        }
+        self.raw[157..157 + HEADER_NAME_LEN].fill(0);
+        self.raw[157..157 + bytes.len()].copy_from_slice(bytes);
+        true
+    }
+
+    pub fn link_name(&self) -> String {
+        let slice = &self.raw[157..157 + HEADER_NAME_LEN];
+        let len = slice.iter().position(|&b| b == 0).unwrap_or(HEADER_NAME_LEN);
+        String::from_utf8_lossy(&slice[..len]).into_owned()
+    }
+
     pub fn update_checksum(&mut self) {
         // C++ `Header::UpdataCheckSum` (`header.cpp:150-165`) does NOT zero the
         // `chksum` field before summing. Freshly built headers have zeroes there,
@@ -163,8 +179,43 @@ impl HdcTarHeader {
     }
 }
 
-/// Packs all files and subdirectories of `src_dir` into `out_tar_path` using HDC's custom
-/// 512-byte tar format (no trailing 1024-byte zero blocks).
+fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    Some(out)
+}
+
+fn is_safe_relative_symlink(base_root: &Path, entry_path: &Path, target: &Path) -> bool {
+    if target.as_os_str().is_empty() || target.is_absolute() {
+        return false;
+    }
+    if target.to_string_lossy().contains('\0') {
+        return false;
+    }
+    let Some(norm_root) = normalize_lexical(base_root) else {
+        return false;
+    };
+    let parent = entry_path.parent().unwrap_or(base_root);
+    let Some(resolved) = normalize_lexical(&parent.join(target)) else {
+        return false;
+    };
+    resolved.starts_with(&norm_root)
+}
+
+/// Packs all files, subdirectories, and safe relative symlinks of `src_dir` into `out_tar_path`
+/// using HDC's custom 512-byte tar format (no trailing 1024-byte zero blocks).
 pub fn compress_dir_to_tar(src_dir: &Path, out_tar_path: &Path) -> Result<()> {
     let mut out = File::create(out_tar_path)?;
     let prefix = src_dir.to_string_lossy();
@@ -173,12 +224,17 @@ pub fn compress_dir_to_tar(src_dir: &Path, out_tar_path: &Path) -> Result<()> {
     } else {
         format!("{prefix}{}", std::path::MAIN_SEPARATOR)
     };
-    write_dir_recursive(src_dir, &prefix_with_sep, &mut out)?;
+    write_dir_recursive(src_dir, src_dir, &prefix_with_sep, &mut out)?;
     out.flush()?;
     Ok(())
 }
 
-fn write_dir_recursive(dir: &Path, root_prefix: &str, out: &mut File) -> Result<()> {
+fn write_dir_recursive(
+    root_dir: &Path,
+    dir: &Path,
+    root_prefix: &str,
+    out: &mut File,
+) -> Result<()> {
     let mut entries: Vec<_> = fs::read_dir(dir)?.filter_map(|e| e.ok()).collect();
     entries.sort_by_key(|e| e.file_name());
 
@@ -191,7 +247,28 @@ fn write_dir_recursive(dir: &Path, root_prefix: &str, out: &mut File) -> Result<
             .unwrap_or(&path_str)
             .replace('\\', "/");
 
-        if meta.is_dir() {
+        if meta.file_type().is_symlink() {
+            let Ok(link_target) = fs::read_link(&path) else {
+                continue;
+            };
+            if !is_safe_relative_symlink(root_dir, &path, &link_target) {
+                log::warn!(
+                    "Skipping unsafe or external symlink in tar: {} -> {}",
+                    path.display(),
+                    link_target.display()
+                );
+                continue;
+            }
+            let target_str = link_target.to_string_lossy().replace('\\', "/");
+            let mut header = HdcTarHeader::default();
+            header.set_file_type(TypeFlag::SoftLink);
+            header.set_size(0);
+            if !header.set_name(&rel) || !header.set_link_name(&target_str) {
+                log::warn!("Skipping overlong symlink entry in tar: {rel}");
+                continue;
+            }
+            out.write_all(&header.to_bytes())?;
+        } else if meta.is_dir() {
             let mut header = HdcTarHeader::default();
             header.set_file_type(TypeFlag::Directory);
             header.set_size(0);
@@ -199,7 +276,7 @@ fn write_dir_recursive(dir: &Path, root_prefix: &str, out: &mut File) -> Result<
                 return Err(ProtoError::SizeLimitExceeded);
             }
             out.write_all(&header.to_bytes())?;
-            write_dir_recursive(&path, root_prefix, out)?;
+            write_dir_recursive(root_dir, &path, root_prefix, out)?;
         } else if meta.is_file() {
             let file_size = meta.len();
             if file_size >= ENTRY_MAX_FILE_SIZE {
@@ -301,6 +378,26 @@ pub fn decompress_tar_to_dir(tar_path: &Path, dst_dir: &Path) -> Result<()> {
                 }
                 outfile.flush()?;
             }
+            TypeFlag::SoftLink => {
+                let link_target = header.link_name();
+                if !is_safe_relative_symlink(dst_dir, &target_path, Path::new(&link_target)) {
+                    return Err(ProtoError::InvalidTar(
+                        "unsafe symlink target in tar archive",
+                    ));
+                }
+                if let Some(parent) = target_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let _ = fs::remove_file(&target_path);
+                #[cfg(unix)]
+                {
+                    std::os::unix::fs::symlink(&link_target, &target_path)?;
+                }
+                #[cfg(windows)]
+                {
+                    let _ = std::os::windows::fs::symlink_file(&link_target, &target_path);
+                }
+            }
             _ => {
                 return Err(ProtoError::InvalidTar("invalid tar entry typeflag"));
             }
@@ -362,6 +459,38 @@ mod tests {
             fs::read(dst.join("sub/feature.hsp")).unwrap(),
             vec![0x5a; 1025]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn safe_relative_symlink_roundtrips_and_escaping_symlink_is_rejected() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("pkgdir");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("entry.hap"), b"hap").unwrap();
+        std::os::unix::fs::symlink("../entry.hap", src.join("sub/alias.hap")).unwrap();
+        std::os::unix::fs::symlink("../../outside", src.join("escape")).unwrap();
+
+        let tar_path = tmp.path().join("sym.tar");
+        compress_dir_to_tar(&src, &tar_path).unwrap();
+
+        let dst = tmp.path().join("out");
+        decompress_tar_to_dir(&tar_path, &dst).unwrap();
+        assert_eq!(
+            fs::read_link(dst.join("sub/alias.hap")).unwrap(),
+            Path::new("../entry.hap")
+        );
+        assert!(!dst.join("escape").exists());
+
+        // Malicious crafted tar header with escaping symlink target must fail extraction.
+        let bad_tar = tmp.path().join("bad.tar");
+        let mut hdr = HdcTarHeader::default();
+        hdr.set_file_type(TypeFlag::SoftLink);
+        assert!(hdr.set_name("evil"));
+        assert!(hdr.set_link_name("../../etc/passwd"));
+        fs::write(&bad_tar, hdr.to_bytes()).unwrap();
+        let bad_dst = tmp.path().join("bad_out");
+        assert!(decompress_tar_to_dir(&bad_tar, &bad_dst).is_err());
     }
 
     #[test]
