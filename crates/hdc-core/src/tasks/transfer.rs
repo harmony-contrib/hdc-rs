@@ -12,8 +12,8 @@
 
 use super::{release_packet_slot, split_command_to_args, TaskContext};
 use hdc_proto::constants::{
-    BUF_SIZE_DEFAULT, HDC_TIME_CONVERT_BASE, MAX_SIZE_IOBUF, MAX_SIZE_IOBUF_STABLE,
-    MAX_TRANSFER_BUF_FACTOR, PAYLOAD_PREFIX_RESERVE,
+    BUF_SIZE_DEFAULT, DEBUG_BUNDLE_PATH, HDC_TIME_CONVERT_BASE, MAX_SIZE_IOBUF,
+    MAX_SIZE_IOBUF_STABLE, MAX_TRANSFER_BUF_FACTOR, PAYLOAD_PREFIX_RESERVE,
 };
 use hdc_proto::enums::{CompressType, HdcCommand, MessageLevel};
 use hdc_proto::error_codes::{check_bundle_name, check_path_traversal};
@@ -394,7 +394,7 @@ impl TransferTask {
             self.config.atime = atime_ns;
             self.config.mtime = mtime_ns;
         }
-        self.file_mode = metadata_file_mode(&meta, "");
+        self.file_mode = metadata_file_mode(&meta, path, "");
         self.transfer_begin = Some(Instant::now());
 
         if self.file_mode_sync {
@@ -472,7 +472,9 @@ impl TransferTask {
                 self.ctx.finish();
                 return false;
             }
-            let app_root = self.ctx.sandbox_root_dir.join(&self.bundle_name);
+            let app_root = self
+                .resolve_bundle_root(&self.bundle_name)
+                .unwrap_or_else(|| self.ctx.sandbox_root_dir.join(&self.bundle_name));
             let combined = app_root.join(self.input_local_path.trim_start_matches('/'));
             let simplified = path_simplify_pb(&combined);
             let app_canon = fs::canonicalize(&app_root).unwrap_or(app_root.clone());
@@ -924,15 +926,44 @@ impl TransferTask {
         self.last_errno = None;
     }
 
+    fn resolve_bundle_root(&self, bundle: &str) -> Option<PathBuf> {
+        let primary = self.ctx.sandbox_root_dir.join(bundle);
+        if primary.exists() {
+            return Some(primary);
+        }
+        let debug_base = Path::new(DEBUG_BUNDLE_PATH);
+        if self.ctx.sandbox_root_dir.starts_with(debug_base) {
+            if let Ok(entries) = fs::read_dir(debug_base) {
+                let mut uids: Vec<u32> = entries
+                    .filter_map(|e| e.ok())
+                    .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+                    .collect();
+                uids.sort_unstable();
+                for uid in uids {
+                    let candidate = debug_base
+                        .join(uid.to_string())
+                        .join("debug_hap")
+                        .join(bundle);
+                    if candidate.exists() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     fn is_valid_bundle_path(&self, bundle: &str) -> bool {
-        check_bundle_name(bundle) && self.ctx.sandbox_root_dir.join(bundle).exists()
+        check_bundle_name(bundle) && self.resolve_bundle_root(bundle).is_some()
     }
 
     fn strip_sandbox_prefix(&self, s: &str) -> String {
         if !self.ctx.is_daemon || self.bundle_name.is_empty() {
             return s.to_string();
         }
-        let prefix = self.ctx.sandbox_root_dir.join(&self.bundle_name);
+        let prefix = self
+            .resolve_bundle_root(&self.bundle_name)
+            .unwrap_or_else(|| self.ctx.sandbox_root_dir.join(&self.bundle_name));
         let pstr = format!("{}/", prefix.display());
         s.strip_prefix(&pstr).unwrap_or(s).to_string()
     }
@@ -943,7 +974,9 @@ impl TransferTask {
                 "[E005102] Remote path: {input} is invalid, path traversal detected."
             ));
         }
-        let app_root = self.ctx.sandbox_root_dir.join(&self.bundle_name);
+        let app_root = self
+            .resolve_bundle_root(&self.bundle_name)
+            .unwrap_or_else(|| self.ctx.sandbox_root_dir.join(&self.bundle_name));
         let combined = app_root.join(input.trim_start_matches('/'));
         let simplified = path_simplify_pb(&combined);
         let app_canon = fs::canonicalize(&app_root).unwrap_or(app_root.clone());
@@ -957,7 +990,7 @@ impl TransferTask {
 
     fn collect_dir_recursive(&mut self, dir: &Path, rel_dir: &str) {
         if let Ok(meta) = fs::metadata(dir) {
-            self.dir_modes.push(metadata_file_mode(&meta, rel_dir));
+            self.dir_modes.push(metadata_file_mode(&meta, dir, rel_dir));
         }
         let Ok(entries) = fs::read_dir(dir) else {
             return;
@@ -988,12 +1021,6 @@ impl TransferTask {
 
 /// Encodes one `CMD_FILE_DATA` / `CMD_APP_DATA` packet with 64-byte `TransferPayload` prefix
 /// and optional LZ4 compression.
-///
-/// C++ `SendIOPayload` (`transfer.cpp:224-245`) calls `LZ4_compress_default` with a
-/// destination buffer of exactly `dataSize` bytes. That call returns 0 when the data
-/// cannot fit, and the sender then falls back to `COMPRESS_NONE`. `compress_chunk`
-/// reproduces exactly that rule (LZ4 only when the block is not larger than the input),
-/// so no synthetic literal-only block is needed.
 pub fn build_data_packet(index: u64, requested_compress: u8, data: &[u8]) -> Vec<u8> {
     let (compress_type, body): (u8, std::borrow::Cow<'_, [u8]>) =
         if !data.is_empty() && requested_compress == CompressType::Lz4 as u8 {
@@ -1034,10 +1061,6 @@ pub fn resolve_relative(cwd: &str, path: &str) -> String {
 }
 
 pub fn path_simplify_str(input: &str) -> String {
-    // `HdcFile::PathSimplify` (`file.cpp:251-272`) always emits an absolute path: components
-    // are joined with a leading separator, `.`/empty components are dropped and a leading `..`
-    // has nothing to pop (so `../../data/...` becomes `/data/...`). This is what makes the
-    // blacklist check immune to relative-path bypasses.
     let mut names: Vec<&str> = Vec::new();
     for group in input.split(['/', '\\']) {
         if group.is_empty() || group == "." {
@@ -1115,7 +1138,74 @@ pub fn sync_target_is_newer(dst_mtime_ns: u64, config_mtime: u64) -> bool {
     (dst_mtime_ns / HDC_TIME_CONVERT_BASE) >= config_mtime
 }
 
-fn metadata_file_mode(meta: &fs::Metadata, full_name: &str) -> FileMode {
+/// Reads SELinux label (`security.selinux`) via `lgetxattr` on Linux/OpenHarmony.
+pub fn read_selinux_context(path: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return String::new();
+        };
+        let mut buf = [0u8; 512];
+        // SAFETY: `c_path` and attribute name are valid NUL-terminated C strings; `buf` is caller-owned.
+        let n = unsafe {
+            libc::lgetxattr(
+                c_path.as_ptr(),
+                b"security.selinux\0".as_ptr() as *const libc::c_char,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+            )
+        };
+        if n > 0 {
+            let slice = &buf[..(n as usize).min(buf.len())];
+            return String::from_utf8_lossy(slice)
+                .trim_end_matches('\0')
+                .to_string();
+        }
+        String::new()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        String::new()
+    }
+}
+
+/// Writes SELinux label (`security.selinux`) via `lsetxattr` on Linux/OpenHarmony (best effort).
+pub fn write_selinux_context(path: &Path, context: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        if context.is_empty() {
+            return;
+        }
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return;
+        };
+        let mut val = context.as_bytes().to_vec();
+        if !val.ends_with(&[0]) {
+            val.push(0);
+        }
+        // SAFETY: `c_path` and attribute name are NUL-terminated; `val` buffer length matches `val.len()`.
+        unsafe {
+            let _ = libc::lsetxattr(
+                c_path.as_ptr(),
+                b"security.selinux\0".as_ptr() as *const libc::c_char,
+                val.as_ptr() as *const libc::c_void,
+                val.len(),
+                0,
+            );
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, context);
+    }
+}
+
+fn metadata_file_mode(meta: &fs::Metadata, path: &Path, full_name: &str) -> FileMode {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -1123,13 +1213,13 @@ fn metadata_file_mode(meta: &fs::Metadata, full_name: &str) -> FileMode {
             perm: meta.mode() as u64,
             u_id: meta.uid() as u64,
             g_id: meta.gid() as u64,
+            context: read_selinux_context(path),
             full_name: full_name.to_string(),
-            ..Default::default()
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = meta;
+        let _ = (meta, path);
         FileMode {
             perm: 0o644,
             full_name: full_name.to_string(),
@@ -1138,8 +1228,8 @@ fn metadata_file_mode(meta: &fs::Metadata, full_name: &str) -> FileMode {
     }
 }
 
-/// Applies `-m` metadata: mode, ownership (best effort; usually root-only) and the optional
-/// platform hook (SELinux label on device).
+/// Applies `-m` metadata: mode, ownership (best effort; usually root-only), SELinux xattr,
+/// and the optional platform hook.
 pub fn apply_file_mode(ctx: &TaskContext, path: &Path, mode: &FileMode) {
     #[cfg(unix)]
     {
@@ -1151,10 +1241,7 @@ pub fn apply_file_mode(ctx: &TaskContext, path: &Path, mode: &FileMode) {
         // EPERM for unprivileged hosts.
         let _ = std::os::unix::fs::chown(path, Some(mode.u_id as u32), Some(mode.g_id as u32));
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-    }
+    write_selinux_context(path, &mode.context);
     if let Some(ref hook) = ctx.file_mode_hook {
         hook.apply(path, mode);
     }
@@ -1285,8 +1372,6 @@ mod tests {
 
     #[test]
     fn lz4_falls_back_to_none_for_incompressible_data() {
-        // `LZ4_compress_default` gets a destination buffer of exactly `dataSize`, so
-        // incompressible input makes it return 0 and C++ sends the chunk uncompressed.
         let mut state = 0x1234_5678u32;
         let data: Vec<u8> = (0..4096)
             .map(|_| {
@@ -1325,14 +1410,11 @@ mod tests {
     #[test]
     fn sync_predicate_matches_upstream_units() {
         let sec = HDC_TIME_CONVERT_BASE;
-        // No `-a`: mtime is 0, so any existing target is "same date or newer".
         assert!(sync_target_is_newer(0, 0));
         assert!(sync_target_is_newer(1_700_000_000 * sec, 0));
-        // `-sync` compares whole destination seconds against the raw config value.
         assert!(sync_target_is_newer(100 * sec, 100));
         assert!(sync_target_is_newer(101 * sec, 100));
         assert!(!sync_target_is_newer(99 * sec, 100));
-        // With `-a` the config value is nanoseconds; seconds never reach it.
         assert!(!sync_target_is_newer(
             1_700_000_000 * sec,
             1_700_000_000 * sec
@@ -1362,7 +1444,6 @@ mod tests {
     async fn two_hundred_packet_stream_releases_all_slots() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("large.bin");
-        // Stable-buffer chunk is 48 KiB; 10 MiB exercises >200 packets.
         std::fs::write(&src, vec![0x5au8; 10 * 1024 * 1024]).unwrap();
         let (c, mut rx) = ctx(false);
         let counter = Arc::new(AtomicUsize::new(0));

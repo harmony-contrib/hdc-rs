@@ -1,11 +1,10 @@
 //! HDC channel client, remote task executor, hilog parser, and high-level third-party
 //! Rust SDK (`HdcClient`, `DirectSession`).
 
-use crate::config::hdc_tmp_dir;
-use crate::config::{parse_listen_host_port, RuntimeConfig};
+use crate::config::{hdc_tmp_dir, parse_listen_host_port, uds_socket_path, RuntimeConfig};
 use crate::crypto::{generate_legacy_keygen_pair, SessionKeyPair};
 use crate::instance::{check_server_running, kill_process, pid_file_path_in, ServerLockState};
-use crate::server::{pullup_server, read_channel_frame};
+use crate::server::{pullup_server_with_options, read_channel_frame};
 use crate::session::{
     spawn_host_session, ChannelPacket, DaemonMeta, HandshakeOutcome, HdcSessionHandle,
     SessionConfig,
@@ -26,11 +25,65 @@ use hdc_proto::headers::{
 };
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+
+/// Transport-agnostic client channel stream (`TcpStream` or Unix domain socket on `-s uds`).
+#[derive(Debug)]
+pub enum ClientStream {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Uds(tokio::net::UnixStream),
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Uds(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Uds(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Uds(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Uds(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct TransferOptions {
@@ -105,6 +158,7 @@ pub struct ChannelExecOptions {
     pub log_level: u8,
     pub stdin_to_tty: bool,
     pub stream_to_stdout: bool,
+    pub forward_listen_ip: Option<String>,
 }
 
 /// Low-level channel client talking to `HdcServer` over TCP (`ChannelHandShake` + 4B BE frames).
@@ -178,17 +232,18 @@ fn log_timestamp() -> String {
 }
 
 impl HdcChannelClient {
-    /// Connects to `HdcServer`, retrying for ~12s with 10ms polls as upstream does
-    /// (`client.cpp:726-737`).
+    /// Connects to `HdcServer` over TCP or Unix Domain Socket (`"uds"`), retrying for ~12s
+    /// with 10ms polls as upstream does (`client.cpp:726-737`).
     pub async fn connect_to_server(
         server_addr: &str,
         auto_pullup: bool,
         log_level: u8,
-    ) -> Result<TcpStream> {
-        Self::connect_to_server_with_deadline(
+    ) -> Result<ClientStream> {
+        Self::connect_to_server_with_options(
             server_addr,
             auto_pullup,
             log_level,
+            None,
             SERVER_CONNECT_WAIT,
         )
         .await
@@ -200,14 +255,39 @@ impl HdcChannelClient {
         auto_pullup: bool,
         log_level: u8,
         wait: Duration,
-    ) -> Result<TcpStream> {
-        let (host, port) = parse_listen_host_port(server_addr).ok_or_else(|| {
-            HdcError::InvalidArgument(format!("invalid server address: {server_addr}"))
-        })?;
-        let connect_host = if host == "::" || host == "0.0.0.0" {
-            "127.0.0.1"
+    ) -> Result<ClientStream> {
+        Self::connect_to_server_with_options(server_addr, auto_pullup, log_level, None, wait).await
+    }
+
+    /// Connect with explicit retry window and optional `-e <ip>` server pullup parameter.
+    pub async fn connect_to_server_with_options(
+        server_addr: &str,
+        auto_pullup: bool,
+        log_level: u8,
+        forward_listen_ip: Option<&str>,
+        wait: Duration,
+    ) -> Result<ClientStream> {
+        let tcp_target = if server_addr == UDS_STR {
+            #[cfg(not(unix))]
+            {
+                return Err(HdcError::InvalidArgument(
+                    "UDS server mode is only supported on Unix targets".to_string(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                None
+            }
         } else {
-            host.as_str()
+            let (host, port) = parse_listen_host_port(server_addr).ok_or_else(|| {
+                HdcError::InvalidArgument(format!("invalid server address: {server_addr}"))
+            })?;
+            let connect_host = if host == "::" || host == "0.0.0.0" {
+                "127.0.0.1".to_string()
+            } else {
+                host
+            };
+            Some((connect_host, port))
         };
 
         if auto_pullup
@@ -216,26 +296,50 @@ impl HdcChannelClient {
                 Ok(ServerLockState::NotRunning)
             )
         {
-            let _ = pullup_server(server_addr, log_level);
+            let _ = pullup_server_with_options(server_addr, log_level, forward_listen_ip);
         }
 
         let deadline = tokio::time::Instant::now() + wait;
         let last_err: std::io::Error = loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let attempt_timeout = remaining.min(Duration::from_secs(2));
-            let err = match tokio::time::timeout(
-                attempt_timeout,
-                TcpStream::connect((connect_host, port)),
-            )
-            .await
-            {
-                Ok(Ok(stream)) => {
-                    let _ = stream.set_nodelay(true);
-                    return Ok(stream);
+            let err = if let Some((ref connect_host, port)) = tcp_target {
+                match tokio::time::timeout(
+                    attempt_timeout,
+                    TcpStream::connect((connect_host.as_str(), port)),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => {
+                        let _ = stream.set_nodelay(true);
+                        return Ok(ClientStream::Tcp(stream));
+                    }
+                    Ok(Err(e)) => e,
+                    Err(_) => {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "connect server timeout")
+                    }
                 }
-                Ok(Err(e)) => e,
-                Err(_) => {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "connect server timeout")
+            } else {
+                #[cfg(unix)]
+                {
+                    let path = uds_socket_path();
+                    match tokio::time::timeout(
+                        attempt_timeout,
+                        tokio::net::UnixStream::connect(&path),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => return Ok(ClientStream::Uds(stream)),
+                        Ok(Err(e)) => e,
+                        Err(_) => std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "connect server timeout",
+                        ),
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    unreachable!()
                 }
             };
             if tokio::time::Instant::now() >= deadline {
@@ -296,8 +400,14 @@ impl HdcChannelClient {
         command: &str,
         opts: &ChannelExecOptions,
     ) -> Result<String> {
-        let mut stream =
-            Self::connect_to_server(server_addr, opts.auto_pullup, opts.log_level).await?;
+        let mut stream = Self::connect_to_server_with_options(
+            server_addr,
+            opts.auto_pullup,
+            opts.log_level,
+            opts.forward_listen_ip.as_deref(),
+            SERVER_CONNECT_WAIT,
+        )
+        .await?;
 
         let Some(srv_hs_bytes) = read_channel_frame(&mut stream).await? else {
             return Err(HdcError::ConnectionFailed(
@@ -669,6 +779,7 @@ impl HdcClient {
             log_level: self.log_level,
             stdin_to_tty: false,
             stream_to_stdout: false,
+            forward_listen_ip: None,
         };
         tokio::time::timeout(
             self.timeout,

@@ -283,6 +283,16 @@ pub fn hdc_tmp_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// Resolves the Unix domain socket path for `-s uds` (`OHOS_HDC_UDS_PATH` override or `UDS_PATH`).
+pub fn uds_socket_path() -> PathBuf {
+    if let Ok(custom) = std::env::var(hdc_proto::constants::ENV_UDS_PATH_OVERRIDE) {
+        if !custom.trim().is_empty() {
+            return PathBuf::from(custom);
+        }
+    }
+    PathBuf::from(hdc_proto::constants::UDS_PATH)
+}
+
 /// Returns current user's `.harmony` directory (`<HOME>/.harmony`).
 pub fn harmony_key_dir() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("HOME") {

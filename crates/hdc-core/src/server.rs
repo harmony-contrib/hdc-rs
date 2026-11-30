@@ -2,10 +2,13 @@
 //! daemon target registry, port-forward registry, `HostReceivePermit` validation, and
 //! USB/UART/TCP session lifecycles.
 
-use crate::config::{hdc_tmp_dir, parse_listen_host_port, EnvConfig, RuntimeConfig};
+use crate::config::{
+    hdc_tmp_dir, log_level_from_env, parse_listen_host_port, uds_socket_path, EnvConfig, LogLevel,
+    RuntimeConfig,
+};
 use crate::crypto::{load_or_generate_session_keypair, SessionKeyPair};
 use crate::instance::clear_server_instance_files;
-use crate::logging::ServerCmdLogger;
+use crate::logging::{GlobalHdcLogger, ServerCmdLogger, ServerLogConfig, ServerLogWriter};
 use crate::session::{
     allocate_session_id, is_key_or_auth_failure, release_session_id, spawn_host_session_with_id,
     ChannelPacket, DaemonMeta, HandshakeOutcome, HdcSessionHandle, HostPermitChecker,
@@ -17,8 +20,9 @@ use crate::tasks::split_command_to_args;
 use crate::tasks::transfer::resolve_relative;
 use crate::translate::string_to_format_command;
 use crate::transport::tcp::{discover_lan_daemons, TcpSessionTransport};
-#[cfg(unix)]
-use crate::transport::uart::UartLinkTransport;
+use crate::transport::uart::{
+    is_uart_connect_key, open_os_serial, parse_uart_connect_key, UartLinkTransport,
+};
 use crate::transport::usb::NusbSessionTransport;
 use crate::transport::SessionTransport;
 use crate::{HdcError, Result};
@@ -30,6 +34,7 @@ use hdc_proto::headers::{
 use hdc_proto::serial_struct::{SerialStruct, TransferConfig};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -37,6 +42,14 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
+
+enum ServerListener {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Uds {
+        listener: tokio::net::UnixListener,
+    },
+}
 
 #[derive(Debug, Clone)]
 struct HostReceivePermit {
@@ -53,10 +66,7 @@ Delete command: \"rm -r ~/.harmony\"";
 
 /// Key forms accepted by `HdcServer::CreateConnect` (`server.cpp:1274-1289`).
 fn supports_connect_key(key: &str) -> bool {
-    key.contains(':')
-        || key.starts_with("COM")
-        || key.starts_with("/dev/ttyUSB")
-        || key.starts_with("/dev/cu.")
+    key.contains(':') || is_uart_connect_key(key)
 }
 
 /// Commands handled on the server main thread regardless of the bound target
@@ -118,8 +128,6 @@ impl HostPermitChecker for ServerPermitChecker {
         {
             return false;
         }
-        // `MatchHostPermit` requires both the stored permit target and the channel's
-        // bound target session to match (`server_for_client.cpp:1054-1064`).
         let channel_matches = self
             .channel_targets
             .lock()
@@ -172,12 +180,14 @@ impl HostPermitChecker for ServerPermitChecker {
 }
 
 pub struct HdcServer {
-    listener: Mutex<Option<TcpListener>>,
+    listener: Mutex<Option<ServerListener>>,
     bound_addr: SocketAddr,
+    uds_path: Option<PathBuf>,
     runtime: RuntimeConfig,
     env: EnvConfig,
     keypair: SessionKeyPair,
     cmd_logger: Arc<ServerCmdLogger>,
+    server_log_writer: Option<Arc<ServerLogWriter>>,
     daemons: Arc<RwLock<BTreeMap<String, DaemonEntry>>>,
     forwards: Arc<RwLock<BTreeMap<String, ForwardRule>>>,
     permits: Arc<Mutex<HashMap<u32, HostReceivePermit>>>,
@@ -193,32 +203,103 @@ pub struct HdcServer {
 }
 
 impl HdcServer {
-    /// Binds a TCP server listener matching `listen_str` (e.g. `"::ffff:127.0.0.1:8710"` or `"127.0.0.1:0"`).
+    /// Binds a TCP or Unix Domain Socket (`"uds"`) server listener matching `listen_str`.
     pub async fn bind(
         listen_str: &str,
         runtime: RuntimeConfig,
         env: EnvConfig,
     ) -> Result<Arc<Self>> {
         if runtime.is_subserver {
-            // `-N` guard (`subserver_manager.cpp:137-147`).
             crate::subserver::check_parent_process();
         }
-        let (host, port) = parse_listen_host_port(listen_str).ok_or_else(|| {
-            HdcError::InvalidArgument(format!("invalid server listen address: {listen_str}"))
-        })?;
-        let listener = bind_server_listener(&host, port).await?;
-        let bound_addr = listener.local_addr()?;
+        let (listener, bound_addr, uds_path) = if listen_str == UDS_STR {
+            #[cfg(unix)]
+            {
+                let path = uds_socket_path();
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::remove_file(&path);
+                let uds = tokio::net::UnixListener::bind(&path)?;
+                (
+                    ServerListener::Uds { listener: uds },
+                    SocketAddr::from(([127, 0, 0, 1], 0)),
+                    Some(path),
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(HdcError::InvalidArgument(
+                    "UDS server mode is only supported on Unix targets".to_string(),
+                ));
+            }
+        } else {
+            let (host, port) = parse_listen_host_port(listen_str).ok_or_else(|| {
+                HdcError::InvalidArgument(format!("invalid server listen address: {listen_str}"))
+            })?;
+            let tcp = bind_server_listener(&host, port).await?;
+            let addr = tcp.local_addr()?;
+            (ServerListener::Tcp(tcp), addr, None)
+        };
+
         let keypair = load_or_generate_session_keypair(None)?;
-        let cmd_logger = Arc::new(ServerCmdLogger::new(env.cmd_record, &hdc_tmp_dir()));
+        let tmp_dir = hdc_tmp_dir();
+        let cmd_logger = Arc::new(ServerCmdLogger::new(env.cmd_record, &tmp_dir));
+
+        let server_log_writer = if runtime.is_server_mode || runtime.is_subserver {
+            let should_open = if runtime.is_subserver {
+                !runtime.subserver_log_file_name.is_empty()
+            } else {
+                true
+            };
+            if should_open {
+                let log_name = if runtime.is_subserver {
+                    runtime.subserver_log_file_name.clone()
+                } else {
+                    LOG_FILE_NAME.to_string()
+                };
+                let log_cfg = ServerLogConfig {
+                    tmp_dir: tmp_dir.clone(),
+                    log_file_name: log_name,
+                    is_subserver: runtime.is_subserver,
+                    max_file_size: MAX_LOG_FILE_SIZE,
+                    max_file_count: usize::from(env.log_file_limit),
+                    max_dir_size: MAX_LOG_DIR_SIZE,
+                    subserver_file_limit: env.subserver_log_file_limit as usize,
+                };
+                let writer = ServerLogWriter::open_and_roll_startup(log_cfg);
+                let file_lvl = effective_server_file_log_level(&runtime);
+                GlobalHdcLogger::attach_writer(Some(Arc::clone(&writer)), file_lvl);
+                if file_lvl != LogLevel::Off {
+                    writer.log_line(
+                        'I',
+                        "server",
+                        &format!(
+                            "Program running. {} Pid:{} Listen:{listen_str}",
+                            get_version(),
+                            std::process::id()
+                        ),
+                    );
+                }
+                Some(writer)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let (shutdown_tx, _) = watch::channel(false);
 
         Ok(Arc::new(Self {
             listener: Mutex::new(Some(listener)),
             bound_addr,
+            uds_path,
             runtime,
             env,
             keypair,
             cmd_logger,
+            server_log_writer,
             daemons: Arc::new(RwLock::new(BTreeMap::new())),
             forwards: Arc::new(RwLock::new(BTreeMap::new())),
             permits: Arc::new(Mutex::new(HashMap::new())),
@@ -234,7 +315,6 @@ impl HdcServer {
         }))
     }
 
-    /// Enables the `HDC_VERSION_CHECK` 108-byte channel handshake form (default off).
     pub fn set_version_check(&self, enabled: bool) {
         self.version_check.store(enabled, Ordering::Relaxed);
     }
@@ -243,7 +323,6 @@ impl HdcServer {
         self.version_check.load(Ordering::Relaxed)
     }
 
-    /// Enables/disables the periodic USB hotplug scan (tests isolate real hardware out).
     pub fn set_usb_autoscan(&self, enabled: bool) {
         self.usb_autoscan.store(enabled, Ordering::Relaxed);
     }
@@ -252,13 +331,18 @@ impl HdcServer {
         self.bound_addr
     }
 
-    pub fn listen_connect_string(&self) -> String {
-        format!("{}:{}", self.bound_addr.ip(), self.bound_addr.port())
+    pub fn server_log_path(&self) -> Option<PathBuf> {
+        self.server_log_writer.as_ref().map(|w| w.log_path())
     }
 
-    /// Stops sessions/supervisors and removes instance resources (`.HDCServer.info`,
-    /// `.HDCServer.pid`, subserver PID line) so `kill` and Ctrl-C follow the same path
-    /// (`TryStopInstance`/`ClearInstanceResource`, `server.cpp:45-89`).
+    pub fn listen_connect_string(&self) -> String {
+        if self.uds_path.is_some() {
+            UDS_STR.to_string()
+        } else {
+            format!("{}:{}", self.bound_addr.ip(), self.bound_addr.port())
+        }
+    }
+
     pub fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         let sessions: Vec<_> = self
@@ -274,15 +358,16 @@ impl HdcServer {
         if self.cleaned.swap(true, Ordering::SeqCst) {
             return;
         }
+        if let Some(ref p) = self.uds_path {
+            let _ = std::fs::remove_file(p);
+        }
         let tmp_dir = hdc_tmp_dir();
-        // Subservers do not own `.HDCServer.*`; only the main server removes them.
         if !self.runtime.is_subserver {
             clear_server_instance_files(&tmp_dir);
         }
         crate::subserver::unregister_subserver_pid(&tmp_dir);
     }
 
-    /// Runs the server accept loop until [`HdcServer::shutdown`] is invoked.
     pub async fn serve(self: &Arc<Self>) -> Result<()> {
         let listener = self
             .listener
@@ -292,7 +377,6 @@ impl HdcServer {
             .ok_or_else(|| HdcError::CommandFailed("server already serving".to_string()))?;
         let mut shut_rx = self.shutdown_tx.subscribe();
 
-        // USB hotplug/rescan supervisor (`host_usb.cpp:346-521`).
         let mut sup_rx = self.shutdown_tx.subscribe();
         let sup_srv = Arc::clone(self);
         let supervisor = tokio::spawn(async move {
@@ -310,32 +394,52 @@ impl HdcServer {
             }
         });
 
-        loop {
-            tokio::select! {
-                _ = shut_rx.changed() => break,
-                res = listener.accept() => {
-                    match res {
-                        Ok((stream, _peer)) => {
-                            let _ = stream.set_nodelay(true);
-                            let srv = Arc::clone(self);
-                            tokio::spawn(async move {
-                                let _ = srv.handle_client_stream(stream).await;
-                            });
-                        }
-                        Err(e) => {
-                            *self.last_error.lock().unwrap() = Some(e.to_string());
-                            break;
+        match listener {
+            ServerListener::Tcp(tcp) => loop {
+                tokio::select! {
+                    _ = shut_rx.changed() => break,
+                    res = tcp.accept() => {
+                        match res {
+                            Ok((stream, _peer)) => {
+                                let _ = stream.set_nodelay(true);
+                                let srv = Arc::clone(self);
+                                tokio::spawn(async move {
+                                    let _ = srv.handle_client_stream(stream).await;
+                                });
+                            }
+                            Err(e) => {
+                                *self.last_error.lock().unwrap() = Some(e.to_string());
+                                break;
+                            }
                         }
                     }
                 }
-            }
+            },
+            #[cfg(unix)]
+            ServerListener::Uds { listener: uds } => loop {
+                tokio::select! {
+                    _ = shut_rx.changed() => break,
+                    res = uds.accept() => {
+                        match res {
+                            Ok((stream, _peer)) => {
+                                let srv = Arc::clone(self);
+                                tokio::spawn(async move {
+                                    let _ = srv.handle_client_stream(stream).await;
+                                });
+                            }
+                            Err(e) => {
+                                *self.last_error.lock().unwrap() = Some(e.to_string());
+                                break;
+                            }
+                        }
+                    }
+                }
+            },
         }
         supervisor.abort();
         Ok(())
     }
 
-    /// Attaches an already-constructed `SessionTransport` (e.g. `MockUsbTransport`, `NusbSessionTransport`,
-    /// or `UartLinkTransport`) and begins its session handshake.
     pub fn attach_transport(
         self: &Arc<Self>,
         connect_key: String,
@@ -413,7 +517,6 @@ impl HdcServer {
         handle
     }
 
-    /// Initiates a TCP connection to `<ip>:<port>` and runs daemon handshake.
     pub async fn connect_tcp_target(self: &Arc<Self>, key: &str) -> Result<HdcSessionHandle> {
         self.connect_tcp_target_mode(key, false).await
     }
@@ -434,7 +537,6 @@ impl HdcServer {
         ))
     }
 
-    /// Scans USB interfaces via `nusb` (excluding reconnecting/explicitly skipped mount points).
     pub async fn scan_and_attach_usb_targets(self: &Arc<Self>) -> usize {
         let Ok(list) = crate::transport::usb::enumerate_hdc_usb_devices() else {
             return 0;
@@ -534,8 +636,6 @@ impl HdcServer {
             return Ok(());
         }
         let initial_key = cli_hs.connect_key();
-        // `hChannel->keepAlive`: set by `CMD_KERNEL_ENABLE_KEEPALIVE`, keeps the channel
-        // open across subsequent commands and parse failures (`channel.cpp:196-203`).
         let mut keep_alive = false;
 
         loop {
@@ -551,10 +651,6 @@ impl HdcServer {
                     let is_ok = cmd_str.starts_with(CMDSTR_SOFTWARE_HELP)
                         || cmd_str == CMDSTR_SOFTWARE_VERSION
                         || cmd_str == "flash";
-                    // `String2FormatCommand` terminates every error with `\n`. Upstream
-                    // `EchoClient` only appends `\r\n` when the message does NOT already
-                    // end in `\n` (`server_for_client.cpp:421-442`), so these single-line
-                    // diagnostics must not gain a carriage return.
                     let msg = if is_ok {
                         immediate_err.clone()
                     } else {
@@ -571,14 +667,8 @@ impl HdcServer {
                 continue;
             }
 
-            // Mirror `CheckAutoFillTarget` (`server_for_client.cpp:1496-1523`): a channel is
-            // unbound when the key is empty, or when it is `any` and there is not exactly one
-            // connected/handshake-complete daemon. An unresolved explicit key stays bound and
-            // falls through to `find_alive_session` for the Not-match diagnostic.
             let is_unbound = initial_key.is_empty()
                 || (initial_key == CMDSTR_CONNECT_ANY && !self.has_exactly_one_alive_session());
-            // Commands handled by the server's main thread never need a bound target,
-            // even when the client supplied `-t` (`server_for_client.cpp:1320-1355`).
             let is_local_only = is_unbound || is_local_command(fmt_cmd.cmd_flag);
 
             if is_local_only {
@@ -597,7 +687,6 @@ impl HdcServer {
                 continue;
             }
 
-            // Resolve "any" or explicit connect_key to an alive connected session
             let session = match self.find_alive_session(&initial_key) {
                 Ok(s) => s,
                 Err(err_msg) => {
@@ -609,7 +698,6 @@ impl HdcServer {
                 }
             };
 
-            // Per-command emergency message enforcement (`server_for_client.cpp:1605-1611`).
             let emgmsg = session.meta().emgmsg;
             if !emgmsg.is_empty() {
                 let line = format_echo_line(MessageLevel::Fail, &emgmsg);
@@ -664,7 +752,6 @@ impl HdcServer {
                 }
             };
 
-            // Decide whether command executes on Daemon, locally as Server host task, or in Remote Client
             let interactive_shell = fmt_cmd.cmd_flag == HdcCommand::ShellInit as u16;
             let mut detached_forward = false;
 
@@ -764,8 +851,6 @@ impl HdcServer {
                         _ => 0,
                     };
                     if fmt_cmd.cmd_flag == HdcCommand::UnityBugreportInit as u16 {
-                        // `bugreport [FILE]`: pass the optional local path to the host task
-                        // (`host_unity.cpp:67-165`); the task forwards an empty init frame.
                         let params = String::from_utf8_lossy(&fmt_cmd.parameters).into_owned();
                         let file = params
                             .strip_prefix(CMDSTR_BUGREPORT)
@@ -819,7 +904,6 @@ impl HdcServer {
                 }
             }
 
-            // Bidirectional proxy loop between client channel and HdcSession
             loop {
                 tokio::select! {
                     cli_res = read_channel_frame(&mut stream) => {
@@ -885,8 +969,6 @@ impl HdcServer {
             if !detached_forward {
                 self.permits.lock().unwrap().remove(&channel_id);
                 session.unregister_channel(channel_id, true);
-                // An `rport` channel is detached from the client but the reverse forwarding
-                // permit/target must stay registered for the subsequent ACTIVE_SLAVE check.
                 self.channel_targets.lock().unwrap().remove(&channel_id);
             }
             let _ = stream.shutdown().await;
@@ -959,8 +1041,6 @@ impl HdcServer {
                     ),
                 )
                 .await;
-                // Upstream broadcasts to each interface for TIME_BASE (1s) apiece; keep the
-                // collection window open long enough for late replies (`host_tcp.cpp:64-107`).
                 let ifaces = crate::transport::tcp::discovery_interface_count().clamp(1, 8);
                 let found = discover_lan_daemons(Duration::from_secs(ifaces as u64))
                     .await
@@ -984,12 +1064,9 @@ impl HdcServer {
             }
             Some(HdcCommand::KernelTargetConnect) => {
                 let key = fmt_cmd.parameters_str().trim_end_matches('\0').to_string();
-                // Extra tokens are not a connect key (`CreateConnect` would fail); the
-                // reference reports "No target available" in this case.
                 if key.split_whitespace().count() > 1 {
                     send_echo(stream, MessageLevel::Fail, "No target available").await;
                 } else if key.is_empty() || !supports_connect_key(&key) {
-                    // `CreateConnect` returns ERR_NO_SUPPORT (`server_for_client.cpp:664-673`).
                     send_echo(stream, MessageLevel::Fail, "CreateConnect failed").await;
                 } else {
                     let already_connected = self
@@ -1009,8 +1086,6 @@ impl HdcServer {
                         match self.connect_and_wait_target(&key, false).await {
                             Ok(_) => send_echo(stream, MessageLevel::Ok, "Connect OK").await,
                             Err(_) => {
-                                // Only upstream daemon fault text may accompany the error;
-                                // Rust transport io::Error details are not user-visible.
                                 let fault = self.daemon_fault(&key);
                                 send_echo(
                                     stream,
@@ -1177,10 +1252,7 @@ impl HdcServer {
                     .await;
                 }
             }
-            Some(HdcCommand::KernelEnableKeepalive) => {
-                // `hChannel->keepAlive = true`; the channel loop stays open
-                // (`server_for_client.cpp:968-974`, `channel.cpp:196-203`). No echo.
-            }
+            Some(HdcCommand::KernelEnableKeepalive) => {}
             Some(HdcCommand::ServiceStart) => {
                 let err_opt = self.last_error.lock().unwrap().take();
                 if let Some(err) = err_opt {
@@ -1234,22 +1306,13 @@ impl HdcServer {
             .and_then(|e| e.session.clone());
         let handle = if let Some(h) = already {
             h
-        } else if key.starts_with("uart:") || key.starts_with("COM") || key.starts_with("/dev/") {
-            #[cfg(unix)]
-            {
-                let port_path = key.strip_prefix("uart:").unwrap_or(key);
-                let file = crate::transport::uart::open_os_serial(port_path, UART_DEFAULT_BAUD)?;
-                let sid = allocate_session_id();
-                let tp = UartLinkTransport::new(file, sid);
-                self.attach_transport_with_id(key.to_string(), None, Box::new(tp), sid, is_check)
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = key;
-                return Err(HdcError::Uart(
-                    "OS serial connect unsupported on this platform".to_string(),
-                ));
-            }
+        } else if key.starts_with("uart:") || is_uart_connect_key(key) || key.starts_with("/dev/") {
+            let raw_spec = key.strip_prefix("uart:").unwrap_or(key);
+            let (port_path, baud) = parse_uart_connect_key(raw_spec, UART_DEFAULT_BAUD)?;
+            let serial = open_os_serial(&port_path, baud)?;
+            let sid = allocate_session_id();
+            let tp = UartLinkTransport::new(serial, sid);
+            self.attach_transport_with_id(key.to_string(), None, Box::new(tp), sid, is_check)
         } else {
             self.connect_tcp_target_mode(key, is_check).await?
         };
@@ -1330,7 +1393,6 @@ impl HdcServer {
             == 1
     }
 
-    /// Upstream daemon fault text (`HDaemonInfo::faultInfo`), if any.
     fn daemon_fault(&self, key: &str) -> String {
         let map = self.daemons.read().unwrap();
         let Some(entry) = map.get(key) else {
@@ -1400,9 +1462,6 @@ impl HdcServer {
         true
     }
 
-    /// Registers a host receive/forward permit. Mirrors `RegisterHostPermit`
-    /// (`server_for_client.cpp:990-1010`): invalid re-registration removes any stale permit,
-    /// duplicate registration is rejected without overwriting the existing one.
     fn register_host_permit(
         &self,
         channel_id: u32,
@@ -1430,7 +1489,6 @@ impl HdcServer {
         let mut permits = self.permits.lock().unwrap();
         match target {
             Some(target) => {
-                // `std::map::emplace`: the first registration wins; duplicates are rejected.
                 permits
                     .entry(channel_id)
                     .or_insert(HostReceivePermit { session_id, target });
@@ -1442,11 +1500,51 @@ impl HdcServer {
     }
 }
 
-/// Spawns a detached background server process (`<exe> -m -s <listen_str>`).
+fn effective_server_file_log_level(runtime: &RuntimeConfig) -> LogLevel {
+    let is_bg = std::env::var(ENV_BACKGROUND_SERVER)
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if is_bg {
+        if let Some(env_lvl) = log_level_from_env() {
+            env_lvl
+        } else if runtime.is_custom_loglevel {
+            runtime.log_level
+        } else {
+            LogLevel::Info
+        }
+    } else if runtime.is_custom_loglevel {
+        runtime.log_level
+    } else {
+        log_level_from_env().unwrap_or(LogLevel::Debug)
+    }
+}
+
+/// Spawns a detached background server process (`<exe> -l <lvl> -s <listen_str> -m`).
 pub fn pullup_server(listen_str: &str, log_level: u8) -> Result<()> {
+    pullup_server_with_options(listen_str, log_level, None)
+}
+
+/// Spawns a detached background server process preserving `-e <forward_listen_ip>` and
+/// enforcing `OHOS_HDC_LOG_LEVEL` > `-l` > `LOG_INFO` priority (`main.cpp` / `hdc.md`).
+pub fn pullup_server_with_options(
+    listen_str: &str,
+    log_level: u8,
+    forward_listen_ip: Option<&str>,
+) -> Result<()> {
+    let effective_lvl = log_level_from_env()
+        .map(|l| l as u8)
+        .unwrap_or(log_level);
     let exe = std::env::current_exe()?;
-    Command::new(exe)
-        .args(["-l", &log_level.to_string(), "-s", listen_str, "-m"])
+    let mut cmd = Command::new(exe);
+    cmd.env(ENV_BACKGROUND_SERVER, "1")
+        .args(["-l", &effective_lvl.to_string(), "-s", listen_str]);
+    if let Some(ip) = forward_listen_ip {
+        let clean = ip.strip_prefix(IPV4_MAPPING_PREFIX).unwrap_or(ip);
+        if !clean.is_empty() && clean != "127.0.0.1" {
+            cmd.args(["-e", clean]);
+        }
+    }
+    cmd.arg("-m")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1563,8 +1661,6 @@ mod tests {
 
     fn ensure_isolated_home() {
         let dir = TEST_HOME.get_or_init(|| {
-            // Short path keeps Unix socket paths under the macOS sun_path limit;
-            // Windows has no `/tmp` and uses the platform temp directory instead.
             #[cfg(target_os = "macos")]
             let dir = TempDir::new_in("/tmp").unwrap();
             #[cfg(not(target_os = "macos"))]
@@ -1590,12 +1686,10 @@ mod tests {
         let srv = HdcServer::bind("127.0.0.1:0", RuntimeConfig::default(), clean_env())
             .await
             .unwrap();
-        // Isolate tests from any real USB device on the host.
         srv.set_usb_autoscan(false);
         srv
     }
 
-    /// Reads one daemon-side `SessionFrame` (PayloadHead framing, not the 4-byte channel prefix).
     async fn read_session_frame(stream: &mut TcpStream) -> Option<SessionFrame> {
         use tokio::io::AsyncReadExt;
         let mut buf = Vec::new();
@@ -1612,7 +1706,6 @@ mod tests {
         }
     }
 
-    /// Minimal daemon that completes host auth with an AUTH_OK reply.
     async fn start_mock_daemon(emgmsg: &str) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -1745,11 +1838,9 @@ mod tests {
             let out = channel_command(&addr, "", cmd).await;
             assert!(out.contains(need_key), "cmd={cmd} out={out:?}");
         }
-        // `auto_connect_key` maps an empty key to "any"; with no daemon this is still unbound.
         let out = channel_command(&addr, CMDSTR_CONNECT_ANY, "install /tmp/x.hap").await;
         assert!(out.contains(need_key), "out={out:?}");
 
-        // An explicit unresolved key is bound and must produce the Not-match diagnostic.
         let out = channel_command(&addr, "bogus-key", "shell").await;
         assert!(
             out.contains("Not match target founded, check connect-key please"),
@@ -1770,12 +1861,10 @@ mod tests {
         let mut stream = open_channel(&addr, "").await;
 
         send_command(&mut stream, "alive").await;
-        // Unknown command: parse error channel must stay alive because keepAlive is set.
         send_command(&mut stream, "definitely-not-a-command").await;
         let first = one_frame(&mut stream).await.expect("parse error echo");
         assert!(first.contains("[Fail]"), "first={first:?}");
 
-        // Second command on the same channel.
         send_command(&mut stream, "list targets").await;
         let second = one_frame(&mut stream).await.expect("second command echo");
         assert_eq!(second, "[Empty]\r\n");
@@ -1796,7 +1885,6 @@ mod tests {
         let first = srv.permits.lock().unwrap().get(&1).cloned().unwrap();
         assert_eq!(first.session_id, 10);
 
-        // Duplicate registration must not overwrite the existing permit.
         srv.register_host_permit(
             1,
             20,
@@ -1807,7 +1895,6 @@ mod tests {
         assert_eq!(still.session_id, first.session_id);
         assert_eq!(still.target, first.target);
 
-        // Invalid re-registration removes the stale permit.
         srv.register_host_permit(1, 20, HdcCommand::FileInit as u16, b"recv");
         assert!(srv.permits.lock().unwrap().get(&1).is_none());
 
@@ -1819,25 +1906,63 @@ mod tests {
         let srv = test_server().await;
         let (addr, serve_task) = start_serving(&srv).await;
 
-        // Empty/unsupported key -> CreateConnect failed.
         let out = channel_command(&addr, "", "tconn").await;
         assert!(out.contains("[Fail]CreateConnect failed"), "out={out:?}");
 
-        // Extra tokens -> No target available.
         let out = channel_command(&addr, "", "tconn foo bar").await;
         assert!(out.contains("[Fail]No target available"), "out={out:?}");
 
-        // Accepted TCP key that cannot connect -> Connect failed without Rust io details.
         let out = channel_command(&addr, "", "tconn 127.0.0.1:1").await;
         assert!(out.contains("[Fail]Connect failed"), "out={out:?}");
         assert!(!out.contains("invalid argument"), "out={out:?}");
         assert!(!out.contains("os error"), "out={out:?}");
 
-        // checkdevice with a bad key -> CreateConnect failed.
         let out = channel_command(&addr, "", "checkdevice bogus").await;
         assert!(out.contains("[Fail]CreateConnect failed"), "out={out:?}");
 
         srv.shutdown();
         serve_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn uds_server_and_client_roundtrip() {
+        ensure_isolated_home();
+        #[cfg(target_os = "macos")]
+        let tmp = TempDir::new_in("/tmp").unwrap();
+        #[cfg(not(target_os = "macos"))]
+        let tmp = TempDir::new().unwrap();
+        let sock = tmp.path().join("hdc_server.sock");
+        std::env::set_var(ENV_UDS_PATH_OVERRIDE, &sock);
+
+        let srv = HdcServer::bind(UDS_STR, RuntimeConfig::default(), clean_env())
+            .await
+            .unwrap();
+        srv.set_usb_autoscan(false);
+        let run = Arc::clone(&srv);
+        let task = tokio::spawn(async move {
+            let _ = run.serve().await;
+        });
+
+        let out = crate::client::HdcChannelClient::execute_command(
+            UDS_STR,
+            None,
+            "checkserver",
+            crate::client::ChannelExecOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains(&format!(
+                "Client version:{}, server version:{}",
+                get_version(),
+                get_version()
+            )),
+            "out={out:?}"
+        );
+
+        srv.shutdown();
+        task.abort();
+        std::env::remove_var(ENV_UDS_PATH_OVERRIDE);
     }
 }

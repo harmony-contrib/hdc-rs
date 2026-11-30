@@ -1,5 +1,5 @@
 //! Regression tests for upstream C++ host-CLI parity (help routing, confirmation
-//! prompts, connection-failure shape, env validation, and `hilog parse`).
+//! prompts, connection-failure shape, env validation, `hdc.log` rotation, and `hilog parse`).
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -182,7 +182,6 @@ fn flash_erase_format_update_do_not_prompt_without_server() {
         vec!["-p", "-s", dead.as_str(), "update", "pkg"],
     ];
 
-    // Spawn concurrently so the ~12s connect wait is paid once in wall time.
     let mut children = Vec::new();
     for args in &cases {
         let mut cmd = isolated_cmd(hdc_bin(), tmp.path());
@@ -222,7 +221,6 @@ fn confirmation_prompts_after_handshake_with_upstream_input_semantics() {
     let erase_prompt = "Confirm erase partition ? (Yes/No) ";
     let format_prompt = "Confirm format partition ? (Yes/No) ";
 
-    // `yes please` -> first three chars accepted.
     let out = run_with_stdin(
         hdc_bin(),
         tmp.path(),
@@ -236,7 +234,6 @@ fn confirmation_prompts_after_handshake_with_upstream_input_semantics() {
         stdout(&out)
     );
 
-    // Leading spaces are skipped; case-insensitive first char.
     let out = run_with_stdin(
         hdc_bin(),
         tmp.path(),
@@ -250,7 +247,6 @@ fn confirmation_prompts_after_handshake_with_upstream_input_semantics() {
         stdout(&out)
     );
 
-    // `n` rejects after one prompt.
     let out = run_with_stdin(
         hdc_bin(),
         tmp.path(),
@@ -264,7 +260,6 @@ fn confirmation_prompts_after_handshake_with_upstream_input_semantics() {
         stdout(&out)
     );
 
-    // Three invalid answers -> three prompts, then reject.
     let out = run_with_stdin(
         hdc_bin(),
         tmp.path(),
@@ -278,7 +273,6 @@ fn confirmation_prompts_after_handshake_with_upstream_input_semantics() {
         stdout(&out)
     );
 
-    // EOF -> three attempts, then reject.
     let out = run_with_stdin(
         hdc_bin(),
         tmp.path(),
@@ -292,7 +286,6 @@ fn confirmation_prompts_after_handshake_with_upstream_input_semantics() {
         stdout(&out)
     );
 
-    // ` -f` bypasses the prompt.
     let out = run_with_stdin(
         hdc_bin(),
         tmp.path(),
@@ -301,7 +294,6 @@ fn confirmation_prompts_after_handshake_with_upstream_input_semantics() {
     );
     assert!(!stdout(&out).contains("Confirm"), "{:?}", stdout(&out));
 
-    // `update` never prompts.
     let out = run_with_stdin(
         hdc_bin(),
         tmp.path(),
@@ -326,9 +318,6 @@ fn uds_rejected_on_desktop() {
 
 #[test]
 fn empty_s_argument_is_dropped_like_the_cpp_reparse() {
-    // `SplitOptionAndCommand` joins the option tokens and re-splits them, so the
-    // empty argv element disappears; `-s` then has a missing optarg and the empty
-    // command produces the standard usage error.
     let tmp = short_temp_dir();
     let out = run_isolated(hdc_bin(), tmp.path(), &["-s", ""]);
     assert_eq!(out.status.code(), Some(0));
@@ -399,7 +388,6 @@ fn local_commands_and_keygen_failures_are_silent() {
 }
 
 #[cfg(unix)]
-#[cfg(unix)]
 #[test]
 fn hilog_parse_executes_external_tool_and_checks_injection() {
     use std::os::unix::fs::PermissionsExt;
@@ -430,13 +418,52 @@ fn hilog_parse_executes_external_tool_and_checks_injection() {
         "must invoke the external hilog tool, not read the file"
     );
 
-    // Grammar accepts any token starting with `parse`.
     let out = run(&["-p", "hilog", "parsex", "anything"]);
     assert_eq!(stdout(&out), "SHIM:parsex anything\n");
 
-    // Injection is rejected before spawning the tool.
     let out = run(&["-p", "hilog", "parse", "a|b"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(stdout(&out), "Incorrect command option\n");
     assert!(!stdout(&out).contains("SHIM"));
+}
+
+#[test]
+fn server_writes_hdc_log_and_rolls_previous_log_into_tgz_on_restart() {
+    let tmp = short_temp_dir();
+    let port = ephemeral_port();
+    let addr = format!("127.0.0.1:{port}");
+
+    let mut srv1_cmd = isolated_cmd(hdc_bin(), tmp.path());
+    srv1_cmd.args(["-m", "-s", addr.as_str()]);
+    let srv1 = ChildGuard::spawn(srv1_cmd);
+    wait_tcp_ready(&addr, &tmp.path().join(".HDCServer.info"));
+
+    let log_path = tmp.path().join("hdc.log");
+    assert!(log_path.exists(), "hdc.log must be created in TMPDIR");
+    let first_log = std::fs::read_to_string(&log_path).unwrap();
+    assert!(
+        first_log.contains("Program running. Ver: 3.2.0g"),
+        "first_log={first_log:?}"
+    );
+    drop(srv1);
+    let _ = std::fs::remove_file(tmp.path().join(".HDCServer.pid"));
+    let _ = std::fs::remove_file(tmp.path().join(".HDCServer.info"));
+
+    let port2 = ephemeral_port();
+    let addr2 = format!("127.0.0.1:{port2}");
+    let mut srv2_cmd = isolated_cmd(hdc_bin(), tmp.path());
+    srv2_cmd.args(["-m", "-s", addr2.as_str()]);
+    let _srv2 = ChildGuard::spawn(srv2_cmd);
+    wait_tcp_ready(&addr2, &tmp.path().join(".HDCServer.info"));
+
+    let rolled: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("hdc-") && n.ends_with(".log.tgz")
+        })
+        .collect();
+    assert_eq!(rolled.len(), 1, "expected 1 rolled .log.tgz: {rolled:?}");
+    assert!(log_path.exists(), "fresh hdc.log must exist after roll");
 }

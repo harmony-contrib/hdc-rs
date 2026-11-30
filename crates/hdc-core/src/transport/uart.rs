@@ -1,6 +1,7 @@
 //! UART serial session transport implementing 24-byte `UartHead` framing,
 //! fragmentation (`<= 4072`B chunks), stop-and-wait ACK/NAK with retransmission,
-//! OS serial port configuration, and mock channel wire with drop simulation.
+//! cross-platform OS serial port configuration (Unix `termios` + Windows `Win32` Overlapped Comm),
+//! and mock channel wire with drop simulation.
 
 use super::{BoxFuture, SessionTransport};
 use crate::{HdcError, Result};
@@ -37,10 +38,29 @@ pub fn parse_uart_connect_key(key: &str, default_baud: u32) -> Result<(String, u
 pub fn is_uart_connect_key(key: &str) -> bool {
     let port = key.split(',').next().unwrap_or("");
     port.starts_with("COM")
+        || port.starts_with("\\\\.\\COM")
         || port.starts_with("/dev/ttyUSB")
         || port.starts_with("/dev/ttySerial")
+        || port.starts_with("/dev/ttyAMA")
+        || port.starts_with("/dev/ttyACM")
         || port.starts_with("/dev/ttyS")
         || port.starts_with("/dev/cu.")
+}
+
+/// Normalizes Windows serial device names (`COM5` / `COM12` -> `\\.\COM5` / `\\.\COM12`)
+/// matching `HdcHostUART::StartUart` (`host_uart.cpp`).
+pub fn normalize_windows_com_path(port_path: &str) -> String {
+    let trimmed = port_path.trim();
+    if trimmed.starts_with(r"\\.\") {
+        trimmed.to_string()
+    } else if trimmed
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("COM"))
+    {
+        format!(r"\\.\{}", trimmed.to_ascii_uppercase())
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Enumerates candidate serial ports on the host OS (`EnumSerialPort`).
@@ -53,29 +73,138 @@ pub fn enumerate_serial_ports() -> Vec<String> {
             let path = format!("/dev/{name}");
             if path.starts_with("/dev/ttyUSB")
                 || path.starts_with("/dev/ttySerial")
+                || path.starts_with("/dev/ttyACM")
                 || path.starts_with("/dev/cu.")
             {
                 ports.push(path);
             }
         }
     }
+    #[cfg(windows)]
+    {
+        ports.extend(enumerate_windows_com_ports());
+    }
     ports.sort();
     ports
 }
 
-/// Opens an OS serial port (Unix `termios` raw mode / Windows Comm) wrapped in an async stream.
-#[cfg(unix)]
-pub fn open_os_serial(port_path: &str, baud: u32) -> Result<tokio::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
+#[cfg(windows)]
+fn enumerate_windows_com_ports() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+    const ERROR_ACCESS_DENIED_CODE: u32 = 5;
 
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
-        .open(port_path)?;
-    configure_unix_termios(file.as_raw_fd(), baud)?;
-    Ok(tokio::fs::File::from_std(file))
+    let mut out = Vec::new();
+    for idx in 1..=256u16 {
+        let dev = format!(r"\\.\COM{idx}");
+        let mut wide: Vec<u16> = dev.encode_utf16().collect();
+        wide.push(0);
+        // SAFETY: `wide` is NUL-terminated; `dwDesiredAccess = 0` queries device existence
+        // without disturbing active readers/writers.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(handle);
+            }
+            out.push(format!("COM{idx}"));
+        } else {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_ACCESS_DENIED_CODE {
+                out.push(format!("COM{idx}"));
+            }
+        }
+    }
+    out
+}
+
+/// Cross-platform OS serial port handle implementing [`AsyncByteDuplex`].
+pub struct OsSerialPort {
+    #[cfg(unix)]
+    inner: tokio::fs::File,
+    #[cfg(windows)]
+    inner: win_serial::WinSerialDuplex,
+    #[cfg(not(any(unix, windows)))]
+    _unsupported: (),
+}
+
+impl AsyncByteDuplex for OsSerialPort {
+    fn write_bytes<'a>(&'a mut self, data: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+        #[cfg(unix)]
+        {
+            Box::pin(async move {
+                self.inner.write_all(data).await?;
+                self.inner.flush().await?;
+                Ok(())
+            })
+        }
+        #[cfg(windows)]
+        {
+            self.inner.write_bytes(data)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = data;
+            Box::pin(async { Err(HdcError::Uart("OS serial unsupported".to_string())) })
+        }
+    }
+
+    fn read_bytes<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize>> {
+        #[cfg(unix)]
+        {
+            Box::pin(async move { Ok(self.inner.read(buf).await?) })
+        }
+        #[cfg(windows)]
+        {
+            self.inner.read_bytes(buf)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = buf;
+            Box::pin(async { Err(HdcError::Uart("OS serial unsupported".to_string())) })
+        }
+    }
+}
+
+/// Opens an OS serial port (Unix `termios` raw mode / Windows Overlapped Comm) wrapped in [`OsSerialPort`].
+pub fn open_os_serial(port_path: &str, baud: u32) -> Result<OsSerialPort> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+            .open(port_path)?;
+        configure_unix_termios(file.as_raw_fd(), baud)?;
+        Ok(OsSerialPort {
+            inner: tokio::fs::File::from_std(file),
+        })
+    }
+    #[cfg(windows)]
+    {
+        Ok(OsSerialPort {
+            inner: win_serial::WinSerialDuplex::open(port_path, baud)?,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (port_path, baud);
+        Err(HdcError::Uart(
+            "OS serial connect unsupported on this platform".to_string(),
+        ))
+    }
 }
 
 #[cfg(unix)]
@@ -102,16 +231,47 @@ fn configure_unix_termios(fd: std::os::unix::io::RawFd, baud: u32) -> Result<()>
             let speed: libc::speed_t = baud as libc::speed_t;
             libc::ioctl(fd, IOSSIOSPEED, &speed);
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             let speed = match baud {
                 2400 => libc::B2400,
                 4800 => libc::B4800,
                 9600 => libc::B9600,
+                19200 => libc::B19200,
+                38400 => libc::B38400,
+                57600 => libc::B57600,
                 115200 => libc::B115200,
+                230400 => libc::B230400,
+                460800 => libc::B460800,
+                500000 => libc::B500000,
+                576000 => libc::B576000,
                 921600 => libc::B921600,
+                1000000 => libc::B1000000,
+                1152000 => libc::B1152000,
                 1500000 => libc::B1500000,
-                _ => libc::B921600,
+                2000000 => libc::B2000000,
+                2500000 => libc::B2500000,
+                3000000 => libc::B3000000,
+                3500000 => libc::B3500000,
+                4000000 => libc::B4000000,
+                _ => libc::B1500000,
+            };
+            libc::cfsetispeed(&mut opts, speed);
+            libc::cfsetospeed(&mut opts, speed);
+            libc::tcflush(fd, libc::TCIOFLUSH);
+            if libc::tcsetattr(fd, libc::TCSANOW, &opts) != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let speed = match baud {
+                9600 => libc::B9600,
+                19200 => libc::B19200,
+                38400 => libc::B38400,
+                57600 => libc::B57600,
+                115200 => libc::B115200,
+                _ => libc::B115200,
             };
             libc::cfsetispeed(&mut opts, speed);
             libc::cfsetospeed(&mut opts, speed);
@@ -122,6 +282,319 @@ fn configure_unix_termios(fd: std::os::unix::io::RawFd, baud: u32) -> Result<()>
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+mod win_serial {
+    use super::{normalize_windows_com_path, BoxFuture, HdcError, Result};
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, oneshot, Mutex};
+    use windows_sys::Win32::Devices::Communication::{
+        GetCommState, PurgeComm, SetCommState, SetCommTimeouts, SetupComm, COMMTIMEOUTS, DCB,
+        NOPARITY, ONESTOPBIT,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
+    };
+
+    const WIN_GENERIC_READ: u32 = 0x8000_0000;
+    const WIN_GENERIC_WRITE: u32 = 0x4000_0000;
+    const WIN_PURGE_ALL: u32 = 0x000F;
+
+    struct SharedCommHandles {
+        comm: usize,
+        stop_event: usize,
+    }
+
+    impl Drop for SharedCommHandles {
+        fn drop(&mut self) {
+            // SAFETY: last owner closes both kernel handles after RX/TX threads have exited.
+            unsafe {
+                CloseHandle(self.comm as HANDLE);
+                CloseHandle(self.stop_event as HANDLE);
+            }
+        }
+    }
+
+    pub struct WinSerialDuplex {
+        handles: Arc<SharedCommHandles>,
+        tx_req: mpsc::Sender<(Vec<u8>, oneshot::Sender<Result<()>>)>,
+        rx_stream: Mutex<mpsc::Receiver<Result<Vec<u8>>>>,
+        rx_pending: VecDeque<u8>,
+    }
+
+    impl WinSerialDuplex {
+        pub fn open(port_path: &str, baud: u32) -> Result<Self> {
+            let norm = normalize_windows_com_path(port_path);
+            let mut wide: Vec<u16> = norm.encode_utf16().collect();
+            wide.push(0);
+
+            // SAFETY: `wide` is NUL-terminated; opens exclusive overlapped handle matching `host_uart.cpp`.
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    WIN_GENERIC_READ | WIN_GENERIC_WRITE,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error().into());
+            }
+
+            // Configure Comm buffers, 8N1 raw binary DCB, and timeouts.
+            let cfg_res: Result<()> = unsafe {
+                let _ = SetupComm(handle, 64 * 1024, 64 * 1024);
+                let mut dcb: DCB = std::mem::zeroed();
+                dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
+                if GetCommState(handle, &mut dcb) == 0 {
+                    Err(std::io::Error::last_os_error().into())
+                } else {
+                    dcb.BaudRate = baud;
+                    dcb.ByteSize = 8;
+                    dcb.Parity = NOPARITY;
+                    dcb.StopBits = ONESTOPBIT;
+                    // fBinary = 1, parity/flow-control bits cleared for raw binary framing.
+                    dcb._bitfield = 0x0001;
+                    if SetCommState(handle, &dcb) == 0 {
+                        Err(std::io::Error::last_os_error().into())
+                    } else {
+                        let timeouts = COMMTIMEOUTS {
+                            ReadIntervalTimeout: 20,
+                            ReadTotalTimeoutMultiplier: 0,
+                            ReadTotalTimeoutConstant: 200,
+                            WriteTotalTimeoutMultiplier: 0,
+                            WriteTotalTimeoutConstant: 2000,
+                        };
+                        if SetCommTimeouts(handle, &timeouts) == 0 {
+                            Err(std::io::Error::last_os_error().into())
+                        } else {
+                            let _ = PurgeComm(handle, WIN_PURGE_ALL);
+                            Ok(())
+                        }
+                    }
+                }
+            };
+            if let Err(e) = cfg_res {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(e);
+            }
+
+            let stop_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if stop_event.is_null() {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(err.into());
+            }
+
+            let handles = Arc::new(SharedCommHandles {
+                comm: handle as usize,
+                stop_event: stop_event as usize,
+            });
+
+            let (tx_req, mut tx_rx) = mpsc::channel::<(Vec<u8>, oneshot::Sender<Result<()>>)>(64);
+            let (rx_tx, rx_stream) = mpsc::channel::<Result<Vec<u8>>>(128);
+
+            let tx_handles = Arc::clone(&handles);
+            std::thread::Builder::new()
+                .name("hdc-uart-win-tx".to_string())
+                .spawn(move || {
+                    let io_ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+                    if io_ev.is_null() {
+                        return;
+                    }
+                    while let Some((data, reply)) = tx_rx.blocking_recv() {
+                        let res = overlapped_write_all(
+                            tx_handles.comm as HANDLE,
+                            io_ev,
+                            tx_handles.stop_event as HANDLE,
+                            &data,
+                        );
+                        let is_err = res.is_err();
+                        let _ = reply.send(res);
+                        if is_err {
+                            break;
+                        }
+                    }
+                    unsafe {
+                        CloseHandle(io_ev);
+                    }
+                })
+                .map_err(|e| HdcError::Uart(format!("spawn UART TX thread failed: {e}")))?;
+
+            let rx_handles = Arc::clone(&handles);
+            std::thread::Builder::new()
+                .name("hdc-uart-win-rx".to_string())
+                .spawn(move || {
+                    let io_ev = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+                    if io_ev.is_null() {
+                        return;
+                    }
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match overlapped_read_once(
+                            rx_handles.comm as HANDLE,
+                            io_ev,
+                            rx_handles.stop_event as HANDLE,
+                            &mut buf,
+                        ) {
+                            Ok(Some(0)) => continue,
+                            Ok(Some(n)) => {
+                                if rx_tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                let _ = rx_tx.blocking_send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                    unsafe {
+                        CloseHandle(io_ev);
+                    }
+                })
+                .map_err(|e| HdcError::Uart(format!("spawn UART RX thread failed: {e}")))?;
+
+            Ok(Self {
+                handles,
+                tx_req,
+                rx_stream: Mutex::new(rx_stream),
+                rx_pending: VecDeque::new(),
+            })
+        }
+
+        pub fn write_bytes<'a>(&'a mut self, data: &'a [u8]) -> BoxFuture<'a, Result<()>> {
+            Box::pin(async move {
+                if data.is_empty() {
+                    return Ok(());
+                }
+                let (reply_tx, reply_rx) = oneshot::channel();
+                self.tx_req
+                    .send((data.to_vec(), reply_tx))
+                    .await
+                    .map_err(|_| HdcError::ChannelClosed)?;
+                reply_rx.await.map_err(|_| HdcError::ChannelClosed)?
+            })
+        }
+
+        pub fn read_bytes<'a>(&'a mut self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<usize>> {
+            Box::pin(async move {
+                while self.rx_pending.is_empty() {
+                    let mut rx = self.rx_stream.lock().await;
+                    match rx.recv().await {
+                        Some(Ok(chunk)) => self.rx_pending.extend(chunk),
+                        Some(Err(e)) => return Err(e),
+                        None => return Ok(0),
+                    }
+                }
+                let n = buf.len().min(self.rx_pending.len());
+                for slot in &mut buf[..n] {
+                    *slot = self.rx_pending.pop_front().unwrap();
+                }
+                Ok(n)
+            })
+        }
+    }
+
+    impl Drop for WinSerialDuplex {
+        fn drop(&mut self) {
+            // Wake both overlapped worker loops immediately so they exit cleanly.
+            unsafe {
+                SetEvent(self.handles.stop_event as HANDLE);
+            }
+        }
+    }
+
+    fn overlapped_write_all(
+        comm: HANDLE,
+        io_ev: HANDLE,
+        stop_ev: HANDLE,
+        data: &[u8],
+    ) -> Result<()> {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            unsafe {
+                ResetEvent(io_ev);
+                let mut ov: OVERLAPPED = std::mem::zeroed();
+                ov.hEvent = io_ev;
+                let mut written: u32 = 0;
+                let chunk = &data[offset..];
+                let ok = WriteFile(
+                    comm,
+                    chunk.as_ptr(),
+                    chunk.len() as u32,
+                    &mut written,
+                    &mut ov,
+                );
+                if ok == 0 {
+                    let err = GetLastError();
+                    if err != ERROR_IO_PENDING {
+                        return Err(std::io::Error::from_raw_os_error(err as i32).into());
+                    }
+                    let wait_handles = [io_ev, stop_ev];
+                    let wr = WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE);
+                    if wr != WAIT_OBJECT_0 {
+                        return Err(HdcError::ChannelClosed);
+                    }
+                    if GetOverlappedResult(comm, &ov, &mut written, 0) == 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                }
+                if written == 0 {
+                    return Err(HdcError::Uart("Win32 UART WriteFile wrote 0 bytes".into()));
+                }
+                offset += written as usize;
+            }
+        }
+        Ok(())
+    }
+
+    fn overlapped_read_once(
+        comm: HANDLE,
+        io_ev: HANDLE,
+        stop_ev: HANDLE,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>> {
+        unsafe {
+            ResetEvent(io_ev);
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.hEvent = io_ev;
+            let mut read_n: u32 = 0;
+            let ok = ReadFile(comm, buf.as_mut_ptr(), buf.len() as u32, &mut read_n, &mut ov);
+            if ok == 0 {
+                let err = GetLastError();
+                if err != ERROR_IO_PENDING {
+                    return Err(std::io::Error::from_raw_os_error(err as i32).into());
+                }
+                let wait_handles = [io_ev, stop_ev];
+                let wr = WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, INFINITE);
+                if wr != WAIT_OBJECT_0 {
+                    return Ok(None);
+                }
+                if GetOverlappedResult(comm, &ov, &mut read_n, 0) == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            Ok(Some(read_n as usize))
+        }
+    }
 }
 
 /// Async byte-stream abstraction so `UartLinkTransport` works over real serial fds or mocks.
@@ -442,17 +915,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uart_key_parsing() {
+    fn uart_key_parsing_and_win32_normalization() {
         assert_eq!(
-            parse_uart_connect_key("COM5,921600", 921600).unwrap(),
-            ("COM5".to_string(), 921600)
+            parse_uart_connect_key("COM5,921600", 1_500_000).unwrap(),
+            ("COM5".to_string(), 921_600)
         );
         assert_eq!(
-            parse_uart_connect_key("/dev/cu.usbserial", 921600).unwrap(),
-            ("/dev/cu.usbserial".to_string(), 921600)
+            parse_uart_connect_key("/dev/cu.usbserial", 1_500_000).unwrap(),
+            ("/dev/cu.usbserial".to_string(), 1_500_000)
         );
+        assert_eq!(normalize_windows_com_path("COM5"), r"\\.\COM5");
+        assert_eq!(normalize_windows_com_path("com12"), r"\\.\COM12");
+        assert_eq!(normalize_windows_com_path(r"\\.\COM12"), r"\\.\COM12");
         assert!(is_uart_connect_key("COM5,921600"));
+        assert!(is_uart_connect_key(r"\\.\COM12,1500000"));
         assert!(is_uart_connect_key("/dev/ttyUSB0"));
+        assert!(is_uart_connect_key("/dev/ttySerial1,1500000"));
         assert!(!is_uart_connect_key("127.0.0.1:8710"));
     }
 

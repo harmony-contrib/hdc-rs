@@ -316,9 +316,6 @@ impl SubserverProcessEntry {
                 let code = exit
                     .code()
                     .unwrap_or(SubserverStatus::SubprocessFail as i32);
-                // Our subserver CLI always exits 0 on startup failure; upstream maps that
-                // case to `INVALID_DEVICE` ("Device not found"), not to a permanent
-                // CONNECTING state that makes the client retry for ~10s.
                 *status_guard = if code == 0 {
                     SubserverStatus::InvalidDevice
                 } else {
@@ -355,17 +352,37 @@ impl SubserverRegistry {
         let Ok(exe) = std::env::current_exe() else {
             return SubserverStatus::SubprocessFail;
         };
-        let child = Command::new(exe)
-            .args([
-                "-N",
-                "-m",
-                "-s",
-                listen_addr,
-                "-o",
-                listen_addr,
-                "-i",
-                serial,
-            ])
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "-N",
+            "-m",
+            "-s",
+            listen_addr,
+            "-o",
+            listen_addr,
+            "-i",
+            serial,
+        ]);
+        if crate::config::EnvConfig::from_env().subserver_log_file_limit > 0 {
+            let safe_serial: String = serial
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let log_name = format!(
+                "{}{}-{}.log",
+                hdc_proto::constants::SUBSERVER_LOG_FILE_PREFIX,
+                safe_serial,
+                crate::logging::format_roll_timestamp()
+            );
+            cmd.args(["-L", &log_name]);
+        }
+        let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -446,8 +463,6 @@ mod tests {
     #[test]
     fn exited_subserver_reports_device_not_found() {
         use std::time::{Duration, Instant};
-        // The Rust subserver CLI exits 0 on startup failure; polling must not stay in
-        // CONNECTING forever (upstream reports "Device not found").
         let child = Command::new("sh")
             .args(["-c", "exit 0"])
             .stdout(Stdio::null())

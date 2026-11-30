@@ -26,6 +26,10 @@ pkg-url = "{ repo }/releases/download/{ name }-v{ version }/{ name }-v{ version 
 pkg-fmt = "tgz"
 bin-dir = "{ bin }{ binary-ext }"
 
+[features]
+default = []
+ohos = ["hdc-core/ohos"]
+
 [dependencies]
 hdc-proto.workspace = true
 hdc-core.workspace = true

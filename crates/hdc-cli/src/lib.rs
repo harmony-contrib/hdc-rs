@@ -14,48 +14,55 @@ use hdc_core::instance::{
     acquire_server_lock, check_server_running, default_inspect_server_instance,
     write_server_instance_info, ServerLockState,
 };
-use hdc_core::server::{pullup_server, HdcServer};
+use hdc_core::logging::GlobalHdcLogger;
+use hdc_core::server::{pullup_server_with_options, HdcServer};
 use hdc_core::subserver::{check_client_param, register_subserver_pid, unregister_subserver_pid};
 use hdc_core::translate::{parse_global_options, split_option_and_command, usage, EarlyExit};
 use hdc_proto::constants::{
     CMDSTR_GENERATE_KEY, CMDSTR_HILOG, CMDSTR_KILLALL_SUB, CMDSTR_SERVICE_KILL,
-    CMDSTR_SERVICE_START, CMDSTR_SPAWN_SUB,
+    CMDSTR_SERVICE_START, CMDSTR_SPAWN_SUB, ENV_BACKGROUND_SERVER,
 };
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Maps upstream log levels (`log.h`) to `env_logger` filters. Rust debug logs are
-/// deliberately hidden below level 5 to avoid emitting extra output upstream would not
-/// print at `LOG_DEBUG` (4) in client mode.
-fn log_filter_for(level: LogLevel) -> log::LevelFilter {
-    match level as u8 {
-        0 => log::LevelFilter::Off,
-        1 => log::LevelFilter::Error,
-        2 => log::LevelFilter::Warn,
-        3 => log::LevelFilter::Info,
-        4 => log::LevelFilter::Info,
-        5 => log::LevelFilter::Debug,
-        _ => log::LevelFilter::Trace,
-    }
-}
-
 fn init_cli_logging(cfg: &RuntimeConfig) {
-    let default_level = if cfg.is_custom_loglevel {
-        log_filter_for(cfg.log_level)
-    } else if cfg.is_server_mode || cfg.is_subserver {
-        log::LevelFilter::Warn
+    let is_bg = std::env::var(ENV_BACKGROUND_SERVER)
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let (console_level, file_level) = if cfg.is_server_mode || cfg.is_subserver {
+        if is_bg {
+            let fl = log_level_from_env().unwrap_or(if cfg.is_custom_loglevel {
+                cfg.log_level
+            } else {
+                LogLevel::Info
+            });
+            (LogLevel::Off, fl)
+        } else {
+            let cl = if cfg.is_custom_loglevel {
+                cfg.log_level
+            } else {
+                LogLevel::Warn
+            };
+            let fl = if cfg.is_custom_loglevel {
+                cfg.log_level
+            } else {
+                log_level_from_env().unwrap_or(LogLevel::Debug)
+            };
+            (cl, fl)
+        }
     } else {
-        // Client mode defaults to `LOG_INFO` upstream (`main.cpp:656-658`) while still
-        // honouring `OHOS_HDC_LOG_LEVEL`.
-        log_filter_for(log_level_from_env().unwrap_or(LogLevel::Info))
+        // Client mode keeps stderr clean below `-l 5` (`parity_cli.rs` contract),
+        // emitting diagnostic logs to stderr only when explicitly requested via `-l 5` / `-l 6`.
+        let cl = if cfg.is_custom_loglevel && cfg.log_level >= LogLevel::All {
+            cfg.log_level
+        } else {
+            LogLevel::Off
+        };
+        (cl, LogLevel::Off)
     };
-    let mut builder = env_logger::Builder::from_default_env();
-    if std::env::var_os("RUST_LOG").is_none() {
-        builder.filter_level(default_level);
-    }
-    let _ = builder.try_init();
+    GlobalHdcLogger::install(console_level, file_level);
 }
 
 async fn wait_shutdown_signal() {
@@ -345,23 +352,45 @@ async fn run_local_ctrl_command(command: &str, cfg: &RuntimeConfig) -> Option<i3
                     }
                 }
             }
+            let pull_lvl = if cfg.is_custom_loglevel {
+                cfg.log_level as u8
+            } else {
+                LogLevel::Info as u8
+            };
             if restart {
-                let _ = pullup_server(&cfg.server_listen_string, cfg.log_level as u8);
+                let _ = pullup_server_with_options(
+                    &cfg.server_listen_string,
+                    pull_lvl,
+                    Some(&cfg.forward_listen_ip),
+                );
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             Some(0)
         }
         LocalCtrl::Start => {
             let restart = command.contains(" -r");
+            let pull_lvl = if cfg.is_custom_loglevel {
+                cfg.log_level as u8
+            } else {
+                LogLevel::Info as u8
+            };
             let tmp = hdc_tmp_dir();
             match check_server_running(&tmp) {
                 Ok(ServerLockState::NotRunning) => {
-                    let _ = pullup_server(&cfg.server_listen_string, cfg.log_level as u8);
+                    let _ = pullup_server_with_options(
+                        &cfg.server_listen_string,
+                        pull_lvl,
+                        Some(&cfg.forward_listen_ip),
+                    );
                 }
                 Ok(ServerLockState::Running) => {
                     if restart && kill_local_server().unwrap_or(false) {
                         tokio::time::sleep(Duration::from_millis(200)).await;
-                        let _ = pullup_server(&cfg.server_listen_string, cfg.log_level as u8);
+                        let _ = pullup_server_with_options(
+                            &cfg.server_listen_string,
+                            pull_lvl,
+                            Some(&cfg.forward_listen_ip),
+                        );
                     }
                 }
                 Err(_) => {}
@@ -453,11 +482,19 @@ where
     // Upstream prompts only after the server handshake succeeds
     // (`CommandWorker` -> `HostUpdater::ConfirmCommand`). `client.rs` is owned by
     // another agent, so probe reachability here and never prompt without a server.
+    let pull_lvl = if cfg.is_custom_loglevel {
+        cfg.log_level as u8
+    } else {
+        LogLevel::Info as u8
+    };
+
     if let Some(prompt) = flash_confirm_prompt(&command) {
-        match HdcChannelClient::connect_to_server(
+        match HdcChannelClient::connect_to_server_with_options(
             &cfg.server_listen_string,
             cfg.is_pull_server,
-            cfg.log_level as u8,
+            pull_lvl,
+            Some(&cfg.forward_listen_ip),
+            hdc_core::client::SERVER_CONNECT_WAIT,
         )
         .await
         {
@@ -475,9 +512,10 @@ where
 
     let opts = ChannelExecOptions {
         auto_pullup: cfg.is_pull_server,
-        log_level: cfg.log_level as u8,
+        log_level: pull_lvl,
         stdin_to_tty: io::stdin().is_terminal(),
         stream_to_stdout: true,
+        forward_listen_ip: Some(cfg.forward_listen_ip.clone()),
     };
     let connect_key = (!cfg.connect_key.is_empty()).then_some(cfg.connect_key.as_str());
 
