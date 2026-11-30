@@ -1,8 +1,8 @@
 # Parity with upstream `developtools_hdc`
 
 `hdc-rs` is a pure-Rust reimplementation of OpenHarmony's `hdc` (host) and
-`hdcd` (device daemon). Behaviour, wire bytes, CLI text, and process lifecycle
-are aligned with the C++ reference in
+`hdcd` (device daemon). Behaviour, wire bytes, CLI text, runtime logging,
+transports, and on-device system integrations are aligned with the C++ reference in
 [`openharmony/developtools_hdc`](https://github.com/openharmony/developtools_hdc).
 
 ## Reference versions
@@ -21,19 +21,21 @@ C++ source, which matches the version this workspace advertises.
 
 | Subsystem | Status | Evidence |
 |---|---|---|
-| Wire protocol: headers, `SessionHandShake`, `TransferConfig`, `PayloadProtect`, USB/UART/channel frames, TLV, tar, LZ4, IPC | Byte-compatible | `hdc-proto` golden tests |
-| Host CLI: two-phase split, 36-command registry, global options, help/verbose text, validation messages, exit codes | Byte-compatible | `translate.rs`, `parity_cli.rs`, `cpp_interop::help_text_matches_official_cpp_hdc` |
-| Server: session multiplexing, auth state machine, TLS 1.3 PSK, permits, local commands, keepalive, discovery, USB hotplug, shutdown cleanup | Aligned | `server.rs`, `session.rs`, `transport/**` tests |
-| Tasks: file send/recv options, sandbox, sync/timestamp/mode, install/uninstall, forward, shell, bugreport, flashd/updater | Aligned | `tasks/**`, daemon E2E |
-| Daemon: mode selection, CLI, property bootstrap, privilege/developer gate, JDWP, USB FFS descriptors, UART, bridge, reboot/remount/runmode/rootrun, app/shell hardening, auth defaults | Aligned (host-testable parts) | `hdc-daemon` tests |
+| Wire protocol: headers, `SessionHandShake`, `TransferConfig`, `PayloadProtect`, USB/UART/channel frames, TLV, tar (including safe relative symlinks), LZ4, IPC | Byte-compatible | `hdc-proto` golden & symlink tar tests |
+| Host CLI: two-phase split, 36-command registry, global options, `-e` pullup forwarding, `-s uds` (`--features ohos`), help/verbose text, validation messages, exit codes | Byte-compatible | `translate.rs`, `parity_cli.rs`, `cpp_interop::help_text_matches_official_cpp_hdc` |
+| Server & Logging: session multiplexing, `hdc.log` / `.hdc.cache.log` / `hdc-%Y%m%d-%H%M%S%03d.log.tgz` 100 MiB & startup rotation, `OHOS_HDC_LOG_LIMIT`, `-L` subserver logs, TCP + UDS listeners, RSA-3072 + TLS 1.3 PSK, permits, keepalive, LAN discovery, USB hotplug | Aligned | `server.rs`, `logging.rs`, `session.rs`, `parity_cli.rs` |
+| Transports: TCP, USB (`nusb` cross-platform + Linux FunctionFS), UART (Unix `termios` + Windows `Win32` Overlapped `\\.\COMx` & `COM1..=COM256` discovery, `,baud` parsing), Emulator Bridge | Aligned | `transport/usb.rs`, `transport/uart.rs`, `transports/**` |
+| Tasks: `file send/recv` (`-a`, `-sync`, `-z`, `-m` DAC + `security.selinux` xattr, `-b` multi-user sandbox), `install`/`uninstall`/`sideload` (4 GiB limit + `/data/updater` OTA staging), `fport`/`rport`, PTY `shell`, `bugreport`, streaming `flashd`/`updater` | Aligned | `tasks/**`, `app.rs`, `flashd.rs`, daemon E2E |
+| Daemon (`hdcd`): `libbegetutil.z.so` live `GetParameter`/`SetParameter` (`param` fallback), `/system/bin/hdcd_user_permit` UI confirmation, `/system/bin/bm` execution, `/dev/block/by-name/*` flashing/erasing/formatting, `libhilog.so` `HiLogPrint`, `libselinux.so.1` contexts, `CredentialServer` UDS, enterprise `persist.hdc.validation_status` | Aligned | `providers.rs`, `auth.rs`, `platform.rs`, `daemon_startup.rs`, `hdcd_cli_contract.rs` |
 | Cross-binary interop: official C++ host ↔ Rust daemon, Rust client ↔ C++ server ↔ Rust daemon | Passing | `crates/hdc-cli/tests/cpp_interop.rs` |
 
 ## How parity is verified
 
 1. **Unit and wire golden tests** — `cargo test --workspace --all-targets`.
-   Protocol serializers, TLV, tar, LZ4, UART/USB framing, TLS-PSK key schedule,
-   RSA-PSS/legacy signatures, CLI translation, and daemon opcode tables all have
-   byte- or string-level assertions.
+   Protocol serializers, TLV, tar (regular files, directories, and relative symlinks),
+   LZ4, UART/USB framing, TLS-PSK key schedule, RSA-PSS/legacy signatures, `hdc.log`
+   rotation, CLI translation, and daemon opcode tables all have byte- or string-level
+   assertions.
 2. **Cross-binary interop** — `crates/hdc-cli/tests/cpp_interop.rs` drives the
    official C++ host binary against the Rust daemon (and the Rust client against
    the C++ server) for RSA-3072 auth, TLS 1.3 PSK, checkserver, shell, file
@@ -43,9 +45,10 @@ C++ source, which matches the version this workspace advertises.
    missing/extra/invalid arguments, option combinations, quoting, and environment
    variables are compared byte-for-byte against the reference binary with isolated
    `HOME`/`TMPDIR` and a unique `OHOS_HDC_SERVER_PORT`.
-4. **Daemon lifecycle** — mode selection (`-u/-t/-i/-b/-forkchild`), property
-   bootstrap, JDWP default listener, USB FunctionFS descriptors, and graceful
-   restart are covered by daemon integration tests.
+4. **Daemon lifecycle & device integration** — mode selection (`-u/-t/-i/-b/-forkchild`),
+   live property bootstrap, JDWP default listener, USB FunctionFS descriptors,
+   credential UDS listener, enterprise connect validation, and graceful restart are
+   covered by daemon integration tests.
 
 Acceptance gate:
 
@@ -56,27 +59,13 @@ cargo test --workspace --all-targets --no-fail-fast
 cargo build --release --package hdc-cli --locked
 ```
 
-## Verification snapshot (2026-11-17)
+## Design choices & safety boundaries
 
-- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`: clean.
-- Cross-target clippy (`x86_64-unknown-linux-gnu` and `x86_64-pc-windows-msvc`) with `-D warnings`: clean, covering the platform-gated transports and daemon paths.
-- `cargo test --workspace --all-targets --no-fail-fast`: **175 tests, 0 failures**
-  across 13 targets, including five daemon E2E scenarios and four C++ interop cases.
-- Differential CLI matrix against the official 3.2.0f binary (233 `hdc`
-  invocations, isolated dirs/ports): **218 pass**; the 10 output and 3 exit
-  mismatches are all attributable to the documented quirks above (`keygen`
-  SIGABRT, piped-stdout buffering loss, `-l5/-l6` traces, and 3.2.0f vs 3.2.0g
-  wording). `-m` and `wait` block by design. A couple of server-race cases
-  occasionally time out on the reference under machine load; each passed on
-  isolated rerun.
-- 12 `hdcd` invocations are Rust-only because the SDK ships no reference daemon
-  binary; their CLI/daemon contracts are covered by `hdcd_cli_contract.rs` and
-  `daemon_startup.rs`.
-
-## Deliberate deviations
-
-These are documented differences, not accidental drift:
-
+- **Zero compile-time C/C++/OpenSSL FFI dependencies.** Host builds link no C
+  crypto or USB libraries. On OpenHarmony Linux devices, `hdcd` binds optional
+  system shared libraries (`libbegetutil.z.so`, `libselinux.so.1`, `libhilog.so`)
+  lazily at runtime via `dlopen`/`dlsym`, falling back gracefully when absent so
+  the exact same crate graph builds and runs on macOS, Linux, and Windows.
 - **Reference-only crashes are not reproduced.** The 3.2.0f binary aborts
   (`SIGABRT`) after `keygen FILE`; this implementation writes both key files and
   exits 0, matching the source's intended behaviour.
@@ -85,52 +74,10 @@ These are documented differences, not accidental drift:
   whole seconds, because that is what the C++ does even though it makes
   `-sync` alone reject existing targets. `CMD_FORWARD_CHECK_RESULT` always
   reports success because the C++ casts the payload pointer, not the boolean.
-- **OHOS-only integrations that need device services are gated or not yet
-  implemented.** Desktop builds reject `-s uds` exactly like the C++ host; the
-  OHOS UDS listener, HUKS-wrapped private keys, enterprise command interception,
-  and statistic reporting remain future work. SELinux labelling is best-effort
-  via `dlsym`; platform behaviour is isolated behind traits so device backends
-  can be added without touching protocol code.
-- **Windows serial (`COMx`) UART is not implemented** in this revision; it
-  returns the explicit "unsupported on this platform" error. Linux/macOS UART is
-  implemented and tested with mock links.
+- **Tar symlinks enforce archive containment.** `TypeFlag::SoftLink` entries
+  inside directory `install` tars round-trip when their link target stays within
+  the archive root; absolute or `..`-escaping symlinks are rejected on both
+  compression and extraction to prevent symlink-escape attacks.
 - **`-l5`/`-l6` internal trace volume may differ.** User-visible command output,
-  error text, and exit codes are aligned; libuv-style `[D]` trace lines are not
-  an interface guarantee.
-- **Some reference stdout-buffering artifacts are not reproduced.** The C++ client
-  reaches `_exit(0)` without flushing piped stdout, and `HostUpdater::ConfirmCommand`
-  flush calls target stdin rather than stdout. As a result, local `spawn-sub`
-  validation messages, `keygen` errors, and an unanswered `flash` prompt are
-  invisible in the reference when stdout is a pipe. This implementation emits them
-  normally; on an interactive terminal both binaries show the same text.
-- **Tar archives skip symlinks/special entries** instead of emitting them like
-  `scandir`-based C++ compression. Regular files and directories are byte
-  compatible; this is a safety choice for extraction.
-- **Wire strings are decoded as UTF-8 (lossily for invalid sequences).** The C++
-  implementation treats them as arbitrary bytes. UTF-8 paths (the norm on
-  OpenHarmony) round-trip exactly; a non-UTF-8 Linux file name is not yet
-  byte-preserving across `TransferConfig`/`FileMode`.
-- **Platform libc `getopt` quirks are normalised.** The macOS/BSD getopt
-  permutation edge cases are handled by the same parser on every host rather
-  than reproducing each libc's behaviour.
-
-### Why the residual matrix differences are not functional gaps
-
-The differential matrix has three sources of remaining difference:
-
-1. **Version drift between the specification and the runnable oracle.** The
-   only shipped reference host binary is `Ver: 3.2.0f`; this workspace targets
-   the `master` source at `Ver: 3.2.0g`. A few diagnostics changed between them
-   (for example `The port must be digit buf:` → `str:`, and the bare `tmode`
-   branch). Matching the binary would mean diverging from the source this
-   project advertises.
-2. **Reference implementation bugs.** `keygen FILE` writes both keys and then
-   aborts with `SIGABRT`; local messages printed just before `_exit(0)` are lost
-   when stdout is a pipe; the flash confirmation flushes stdin instead of stdout,
-   so an unanswered prompt is invisible when piped. These do not change what the
-   command does — only what a redirected stdout happens to retain. Reproducing
-   them would make the Rust CLI less usable for no functional gain.
-3. **Internal trace output.** At `-l5`/`-l6` the C++ host prints libuv handle
-   types, random channel ids, and C++ file/line tags. A Rust implementation has
-   no equivalent internal objects to report; command output and exit status are
-   identical.
+  error text, `hdc.log` lifecycle, and exit codes are aligned; internal libuv
+  handle debug strings are not an interface guarantee.

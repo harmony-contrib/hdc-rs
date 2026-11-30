@@ -159,9 +159,11 @@ A four-crate workspace following a clean protocol / host-engine / daemon / CLI s
 - `OHOS_HDC_SERVER_PORT` — Server TCP listen port (`1..=65535`, default `8710`)
 - `OHOS_HDC_ENCRYPT_CHANNEL` — Set to `1` to negotiate TLS 1.3 PSK (`AUTH_SSL_TLS_PSK`) over TCP
 - `OHOS_HDC_HEARTBEAT` — Set to `1` to disable session heartbeats
-- `OHOS_HDC_LOG_LEVEL` — Log verbosity (`0..=6`)
-- `OHOS_HDC_CMD_RECORD` — Set to `1` to record server commands to timestamped logs in temp dir
-- `OHOS_HDC_LOG_LIMIT` — File count threshold for log rotation cleanup (default `30`)
+- `OHOS_HDC_LOG_LEVEL` — Log verbosity (`0..=6`; takes priority over `-l` when pulling up background server)
+- `OHOS_HDC_CMD_RECORD` — Set to `1` to record server commands to timestamped logs in temp dir (`hdc_cmd/`)
+- `OHOS_HDC_LOG_LIMIT` — Archive count threshold for `hdc-*.log.tgz` rotation cleanup (default `30`, 100 MiB roll, 3 GiB cap)
+- `OHOS_HDC_SUBSERVER_LOG_FILE` — Max subserver log file count (`hdc-subserver-*.log`, `0..=20`)
+- `OHOS_HDC_UDS_PATH` — Override Unix domain socket path when compiled with `--features ohos` (`-s uds`, default `/data/hdc/hdc_debug/hdc_server`)
 
 ## Parity with upstream
 
