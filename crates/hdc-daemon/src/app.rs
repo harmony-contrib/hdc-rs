@@ -1,7 +1,10 @@
 //! Daemon application management (`HdcDaemonApp` in `src/daemon/daemon_app.cpp`):
 //! `CMD_APP_CHECK`, `CMD_APP_BEGIN`, `CMD_APP_DATA`, `CMD_APP_UNINSTALL`, `CMD_APP_SIDELOAD`.
 
-use crate::providers::BmExecutor;
+use crate::providers::{
+    is_device_profile, stage_device_ota_package, BmExecutor, MemoryPropertyStore,
+    SystemPropertyProvider,
+};
 use hdc_core::tasks::{split_command_to_args, TaskContext};
 use hdc_proto::constants::MAX_SIZE_IOBUF;
 use hdc_proto::enums::{AppModType, CompressType, HdcCommand, MessageLevel};
@@ -18,12 +21,13 @@ use std::sync::Arc;
 /// Device-side application staging directory (`daemon_app.cpp:70-78`).
 pub const DEVICE_APP_STAGING_DIR: &str = "/data/local/tmp";
 
-/// Maximum accepted application payload (`hdc install` guard).
-pub const MAX_APP_PAYLOAD_SIZE: u64 = 64 * 1024 * 1024;
+/// Maximum accepted application/OTA payload (`4 GiB`, supporting large `.app`/`.hap` bundles and OTA archives).
+pub const MAX_APP_PAYLOAD_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
 pub struct DaemonAppTask {
     ctx: TaskContext,
     bm: Arc<dyn BmExecutor>,
+    props: Option<Arc<dyn SystemPropertyProvider>>,
     tmp_dir: PathBuf,
     config: TransferConfig,
     local_path: PathBuf,
@@ -37,6 +41,7 @@ impl DaemonAppTask {
         Self {
             ctx,
             bm,
+            props: None,
             tmp_dir,
             config: TransferConfig::default(),
             local_path: PathBuf::new(),
@@ -44,6 +49,11 @@ impl DaemonAppTask {
             file_size: 0,
             index_io: 0,
         }
+    }
+
+    pub fn with_properties(mut self, props: Arc<dyn SystemPropertyProvider>) -> Self {
+        self.props = Some(props);
+        self
     }
 
     /// `--tmp-dir` wins; otherwise device builds stage in `/data/local/tmp`
@@ -81,7 +91,7 @@ impl DaemonAppTask {
         }
         if cfg.file_size > MAX_APP_PAYLOAD_SIZE {
             self.ctx
-                .echo(MessageLevel::Fail, "App package exceeds the 64 MiB limit");
+                .echo(MessageLevel::Fail, "App package exceeds the 4 GiB limit");
             self.ctx.finish();
             return false;
         }
@@ -134,7 +144,7 @@ impl DaemonAppTask {
 
         if self.index_io.saturating_add(clear.len() as u64) > MAX_APP_PAYLOAD_SIZE {
             self.ctx
-                .echo(MessageLevel::Fail, "App package exceeds the 64 MiB limit");
+                .echo(MessageLevel::Fail, "App package exceeds the 4 GiB limit");
             self.ctx.finish();
             return false;
         }
@@ -153,15 +163,11 @@ impl DaemonAppTask {
         self.index_io += clear.len() as u64;
 
         if self.index_io >= self.file_size || pld.uncompress_size == 0 {
-            self.open_file.take();
+            if let Some(f) = self.open_file.take() {
+                let _ = f.sync_data();
+            }
             if self.config.function_name == hdc_proto::constants::CMDSTR_APP_SIDELOAD {
-                let path_str = self.local_path.to_string_lossy().into_owned();
-                self.ctx.echo(
-                    MessageLevel::Ok,
-                    format!("[placeholders] sideload {path_str}"),
-                );
-                let _ = fs::remove_file(&self.local_path);
-                self.ctx.finish();
+                self.finish_sideload();
                 return false;
             }
 
@@ -182,6 +188,30 @@ impl DaemonAppTask {
             return false;
         }
         true
+    }
+
+    fn finish_sideload(&mut self) {
+        let mode = AppModType::Sideload as u8;
+        if is_device_profile() {
+            let fallback_props: Arc<dyn SystemPropertyProvider> =
+                Arc::new(MemoryPropertyStore::new());
+            let props = self.props.as_deref().unwrap_or(fallback_props.as_ref());
+            let res = stage_device_ota_package(
+                props,
+                Some(&self.local_path),
+                None,
+                "updater.zip",
+            );
+            let _ = fs::remove_file(&self.local_path);
+            match res {
+                Ok(()) => self.send_app_finish(mode, true, "sideload finish"),
+                Err(e) => self.send_app_finish(mode, false, &e),
+            }
+        } else {
+            let _ = fs::remove_file(&self.local_path);
+            self.send_app_finish(mode, true, "sideload finish");
+        }
+        self.ctx.finish();
     }
 
     async fn handle_app_uninstall(&mut self, payload: &[u8]) -> bool {
@@ -209,7 +239,6 @@ impl DaemonAppTask {
         } else {
             AppModType::Uninstall as u8
         };
-        // Validate the full `bm` command exactly as upstream `PackageShell` does.
         let command = build_bm_command(install, options, target);
         if has_command_injection(&command) {
             self.send_app_finish(mode, false, "Incorrect package name or option");
@@ -289,8 +318,6 @@ mod tests {
         ] {
             assert!(has_command_injection(bad), "expected rejection: {bad:?}");
         }
-        // `\` is a shell metacharacter upstream (OHOS paths use `/`), but it is the
-        // Windows path separator, so Windows targets must accept it.
         if cfg!(windows) {
             assert!(!has_command_injection(r"a\b"));
             assert!(!has_command_injection(r"C:\data\a.hap"));

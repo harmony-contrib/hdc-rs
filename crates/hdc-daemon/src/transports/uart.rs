@@ -1,10 +1,12 @@
-//! Daemon UART listener adapter (`HdcDaemonUART`).
+//! Daemon UART listener adapter (`HdcDaemonUART`), supporting both Unix `/dev/tty*`
+//! and Windows `COMx` serial endpoints.
 
-use hdc_core::transport::uart::{AsyncByteDuplex, UartLinkTransport};
+use hdc_core::transport::uart::{
+    open_os_serial as open_host_or_daemon_serial, parse_uart_connect_key, AsyncByteDuplex,
+    UartLinkTransport,
+};
 use hdc_core::transport::SessionTransport;
-#[cfg(unix)]
 use hdc_core::Result;
-#[cfg(unix)]
 use hdc_proto::constants::UART_DAEMON_BAUD;
 
 pub struct DaemonUartListener;
@@ -20,32 +22,33 @@ impl DaemonUartListener {
         Box::new(UartLinkTransport::new(wire, session_id))
     }
 
-    #[cfg(unix)]
-    pub fn open_os_serial(port_path: &str, session_id: u32) -> Result<Box<dyn SessionTransport>> {
-        let file = hdc_core::transport::uart::open_os_serial(port_path, UART_DAEMON_BAUD)?;
-        Ok(Box::new(UartLinkTransport::new(file, session_id)))
+    pub fn open_os_serial(port_spec: &str, session_id: u32) -> Result<Box<dyn SessionTransport>> {
+        let (port_path, baud) = parse_uart_connect_key(port_spec, UART_DAEMON_BAUD)?;
+        let serial = open_host_or_daemon_serial(&port_path, baud)?;
+        Ok(Box::new(UartLinkTransport::new(serial, session_id)))
     }
 
     /// Serves one UART session at a time and re-opens the device every 1.5 s, mirroring
     /// `HdcDaemonUART::WatcherTimerCallBack`/`Initial` in `src/daemon/daemon_uart.cpp`.
-    #[cfg(unix)]
     pub async fn serve_device(
         daemon: std::sync::Arc<crate::HdcDaemon>,
-        port_path: String,
+        port_spec: String,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
         loop {
             if *shutdown.borrow() {
                 break;
             }
-            if std::path::Path::new(&port_path).exists() {
-                match Self::open_os_serial(&port_path, 0) {
+            let port_only = port_spec.split(',').next().unwrap_or(&port_spec);
+            let candidate_exists = cfg!(windows) || std::path::Path::new(port_only).exists();
+            if candidate_exists {
+                match Self::open_os_serial(&port_spec, 0) {
                     Ok(transport) => {
                         if daemon.serve_transport(transport).await.is_err() {
-                            log::warn!("UART session on {port_path} ended with error");
+                            log::warn!("UART session on {port_spec} ended with error");
                         }
                     }
-                    Err(e) => log::debug!("open uart {port_path} failed: {e}"),
+                    Err(e) => log::debug!("open uart {port_spec} failed: {e}"),
                 }
             }
             tokio::select! {

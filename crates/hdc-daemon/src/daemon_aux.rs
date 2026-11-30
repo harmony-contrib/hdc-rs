@@ -153,6 +153,40 @@ impl CredentialServer {
         stream.flush().await?;
         Ok(())
     }
+
+    /// Binds and serves `HDC_CREDENTIAL_SOCKET_PATH` (`/data/hdc/hdc_huks/hdc_credential.socket`)
+    /// until `shutdown` fires.
+    #[cfg(unix)]
+    pub async fn serve_listener(
+        self: std::sync::Arc<Self>,
+        socket_path: std::path::PathBuf,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<()> {
+        if let Some(parent) = socket_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&socket_path);
+        let listener = tokio::net::UnixListener::bind(&socket_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660));
+        }
+        loop {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                res = listener.accept() => {
+                    let Ok((stream, _)) = res else { break; };
+                    let srv = std::sync::Arc::clone(&self);
+                    tokio::spawn(async move {
+                        let _ = srv.serve_stream(stream).await;
+                    });
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&socket_path);
+        Ok(())
+    }
 }
 
 /// Writes `persist.hdc.daemon.auth_result` matching `hdcd_user_permit/src/main.cpp`.

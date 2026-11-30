@@ -1,11 +1,5 @@
-//! Device-only platform backends used by the daemon opcodes.
-//!
-//! Upstream performs remount, power-control, and privilege checks with raw
-//! Linux syscalls (`daemon_unity.cpp:173-320`, `system_depend.cpp:59-89`,
-//! `main.cpp:209-299`). Keeping those behind traits lets the same opcode
-//! handlers run unchanged on a host (tests/macOS) with an in-memory mock.
-//!
-//! `lib.rs` already declares `pub mod platform;`.
+//! Device-only platform backends used by the daemon opcodes (`remount`, `reboot`,
+//! privilege checks, SELinux context transitions, and runtime `libhilog.so` logging).
 
 use crate::providers::SystemPropertyProvider;
 use std::sync::{Arc, Mutex};
@@ -16,8 +10,6 @@ pub trait RemountBackend: Send + Sync {
 }
 
 /// Triggers a device reboot through `ohos.startup.powerctrl` (`SystemDepend::RebootDevice`).
-///
-/// `reason` is the fully-formatted value (`"reboot"` or `"reboot,<target>"`).
 pub trait RebootBackend: Send + Sync {
     fn reboot(&self, reason: &str) -> bool;
 }
@@ -29,7 +21,6 @@ pub trait PrivilegeBackend: Send + Sync {
 
 /// Combined platform surface consumed by [`crate::unity::UnityTask`].
 pub trait PlatformBackends: RemountBackend + RebootBackend + PrivilegeBackend {
-    /// Compile-time `HDC_EMULATOR` equivalent. Desktop/device builds default to false.
     fn is_emulator(&self) -> bool {
         false
     }
@@ -167,7 +158,6 @@ impl PlatformBackends for MockPlatform {
     }
 }
 
-/// Linux `_IO(0x12, 93)`; `libc` does not expose it on every target.
 #[cfg(target_os = "linux")]
 const BLKROSET: libc::c_ulong = 0x125d;
 
@@ -180,7 +170,6 @@ fn linux_remount() -> Result<(), String> {
             .map(|m| m.file_type().is_dir())
             .unwrap_or(false)
     };
-    // Upstream remounts /vendor and maps the /system mount to "/".
     if is_dir("/vendor") {
         let _ = linux_remount_partition("/vendor");
     }
@@ -210,7 +199,6 @@ fn linux_remount_partition(dir: &str) -> Option<()> {
         return None;
     }
     let c_dev = CString::new(dev.clone()).ok()?;
-    // SAFETY: open/ioctl/close operate on a valid NUL-terminated path and a local int.
     unsafe {
         let fd = libc::open(c_dev.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
         if fd < 0 {
@@ -223,7 +211,6 @@ fn linux_remount_partition(dir: &str) -> Option<()> {
 
     let c_dir = CString::new(dir).ok()?;
     let c_fs = CString::new("none").ok()?;
-    // SAFETY: all pointers remain valid for the duration of the call.
     let rc = unsafe {
         libc::mount(
             c_dev.as_ptr(),
@@ -240,8 +227,6 @@ fn linux_remount_partition(dir: &str) -> Option<()> {
     }
 }
 
-/// Parses `/proc/mounts` looking up the device backing `to_query`
-/// (`HdcDaemonUnity::FindMountDeviceByPath`).
 #[cfg(target_os = "linux")]
 fn find_mount_device(to_query: &str) -> Option<String> {
     let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
@@ -257,9 +242,6 @@ fn find_mount_device(to_query: &str) -> Option<String> {
 }
 
 /// Selects the child SELinux label following `HdcShell::SetSelinuxLabel`.
-///
-/// Returns `None` on non-Linux hosts or when the current context is neither
-/// `u:r:hdcd:s0` nor `u:r:updater:s0` (upstream leaves the label untouched).
 pub fn select_selinux_label(props: &dyn SystemPropertyProvider) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -289,9 +271,6 @@ pub fn select_selinux_label(props: &dyn SystemPropertyProvider) -> Option<String
 }
 
 /// Applies an SELinux label through `libselinux` when it is loaded.
-///
-/// `dlsym` keeps `hdc-daemon` linkable on Linux hosts without libselinux.
-/// Safe to call from a `pre_exec` hook (no allocation after the lookup).
 pub fn apply_selinux_label(label: &str) {
     #[cfg(target_os = "linux")]
     {
@@ -301,7 +280,6 @@ pub fn apply_selinux_label(label: &str) {
         let Ok(c_label) = CString::new(label) else {
             return;
         };
-        // SAFETY: resolve libselinux's setcon lazily; no-op when absent.
         unsafe {
             let sym = libc::dlsym(libc::RTLD_DEFAULT, c"setcon".as_ptr().cast());
             if !sym.is_null() {
@@ -321,7 +299,6 @@ fn current_selinux_label() -> Option<String> {
     type Getcon = unsafe extern "C" fn(*mut *mut libc::c_char) -> libc::c_int;
     type Freecon = unsafe extern "C" fn(*mut libc::c_char) -> libc::c_int;
 
-    // SAFETY: libselinux symbols are optional; validate each before calling.
     unsafe {
         let getcon_sym = libc::dlsym(libc::RTLD_DEFAULT, c"getcon".as_ptr().cast());
         let freecon_sym = libc::dlsym(libc::RTLD_DEFAULT, c"freecon".as_ptr().cast());
@@ -337,6 +314,71 @@ fn current_selinux_label() -> Option<String> {
         let label = std::ffi::CStr::from_ptr(con).to_string_lossy().into_owned();
         freecon(con);
         Some(label)
+    }
+}
+
+/// Emits a log record to OpenHarmony `hilogd` via runtime-loaded `libhilog.so` (`HiLogPrint`)
+/// when available on device (`LOG_CORE = 3`, domain `0xD002D13`, tag `"HDC_LOG"`).
+pub fn try_hilog_print(level: log::Level, message: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::{c_char, c_int, c_uint, CString};
+        use std::sync::OnceLock;
+
+        type HiLogPrintFn = unsafe extern "C" fn(
+            c_uint,
+            c_uint,
+            c_uint,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> c_int;
+
+        static HILOG_FN: OnceLock<Option<HiLogPrintFn>> = OnceLock::new();
+        let Some(func) = HILOG_FN
+            .get_or_init(|| unsafe {
+                for soname in [c"libhilog.so", c"libhilog.z.so", c"libhilog_ndk.z.so"] {
+                    let handle = libc::dlopen(soname.as_ptr(), libc::RTLD_LAZY);
+                    if handle.is_null() {
+                        continue;
+                    }
+                    let sym = libc::dlsym(handle, c"HiLogPrint".as_ptr());
+                    if !sym.is_null() {
+                        return Some(std::mem::transmute(sym));
+                    }
+                }
+                None
+            })
+            .as_ref()
+        else {
+            return false;
+        };
+
+        let hilog_lvl: c_uint = match level {
+            log::Level::Trace | log::Level::Debug => 3,
+            log::Level::Info => 4,
+            log::Level::Warn => 5,
+            log::Level::Error => 6,
+        };
+        let Ok(c_msg) = CString::new(message.replace('\0', " ")) else {
+            return false;
+        };
+        unsafe {
+            let _ = func(
+                3,
+                hilog_lvl,
+                0xD002_D13,
+                c"HDC_LOG".as_ptr(),
+                c"%{public}s".as_ptr(),
+                c_msg.as_ptr(),
+            );
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (level, message);
+        false
     }
 }
 

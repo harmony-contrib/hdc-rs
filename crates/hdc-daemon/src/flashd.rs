@@ -1,4 +1,5 @@
-//! Daemon flashd updater task (`CMD_FLASHD_*`), delegating partition/image updates to [`FlashBackend`].
+//! Daemon flashd updater task (`CMD_FLASHD_*`), delegating partition/image updates to [`FlashBackend`]
+//! and automatically spooling large images (`> 16 MiB`) to disk so multi-GiB flashes never OOM.
 
 use crate::providers::FlashBackend;
 use hdc_core::tasks::{split_command_to_args, TaskContext};
@@ -6,13 +7,22 @@ use hdc_proto::constants::PAYLOAD_PREFIX_RESERVE;
 use hdc_proto::enums::{HdcCommand, MessageLevel};
 use hdc_proto::headers::FeatureFlagsUnion;
 use hdc_proto::serial_struct::{SerialStruct, TransferConfig, TransferPayload};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Payloads larger than 16 MiB are streamed to a temporary file on disk instead of RAM.
+const SPOOL_TO_DISK_THRESHOLD: u64 = 16 * 1024 * 1024;
 
 pub struct FlashdTask {
     ctx: TaskContext,
     backend: Arc<dyn FlashBackend>,
+    tmp_dir: PathBuf,
     config: TransferConfig,
     buf: Vec<u8>,
+    spool_file: Option<(PathBuf, File)>,
+    received_bytes: u64,
 }
 
 impl FlashdTask {
@@ -20,9 +30,26 @@ impl FlashdTask {
         Self {
             ctx,
             backend,
+            tmp_dir: std::env::temp_dir(),
             config: TransferConfig::default(),
             buf: Vec::new(),
+            spool_file: None,
+            received_bytes: 0,
         }
+    }
+
+    pub fn with_tmp_dir(mut self, tmp_dir: impl Into<PathBuf>) -> Self {
+        self.tmp_dir = tmp_dir.into();
+        self
+    }
+
+    fn cleanup_spool(&mut self) {
+        if let Some((path, file)) = self.spool_file.take() {
+            drop(file);
+            let _ = fs::remove_file(path);
+        }
+        self.buf.clear();
+        self.received_bytes = 0;
     }
 
     pub async fn command_dispatch(&mut self, command: u16, payload: &[u8]) -> bool {
@@ -30,9 +57,6 @@ impl FlashdTask {
             return false;
         };
         match cmd {
-            // `HostUpdater` translates `update <file>` / `flash <partition> <file>` into these
-            // init opcodes; accept them so a daemon-local task starts a transfer instead of
-            // silently dropping the channel.
             HdcCommand::FlashdUpdateInit => {
                 self.handle_init(payload, hdc_proto::constants::CMDSTR_FLASHD_UPDATE)
             }
@@ -43,22 +67,16 @@ impl FlashdTask {
             HdcCommand::FlashdData => self.handle_data(payload).await,
             HdcCommand::FlashdErase => self.handle_erase(payload).await,
             HdcCommand::FlashdFormat => self.handle_format(payload).await,
-            // Builder/status frames are peer-originated in the full updater flow; the
-            // daemon emits its own Begin/Progress/Finish, so keep the task alive.
             HdcCommand::FlashdBegin | HdcCommand::FlashdProgress | HdcCommand::FlashdFinish => true,
             _ => false,
         }
     }
 
-    /// Prepares an update/flash transfer from the translated init command.
-    ///
-    /// Upstream `host_updater.cpp` uses this only on the host side; the daemon
-    /// half is completed by the following `CHECK/BEGIN/DATA/PROGRESS/FINISH`.
     fn handle_init(&mut self, payload: &[u8], function: &str) -> bool {
         let params = String::from_utf8_lossy(payload)
             .trim_end_matches('\0')
             .to_string();
-        self.buf.clear();
+        self.cleanup_spool();
         self.config.function_name = function.to_string();
         self.config.options = params;
         true
@@ -71,7 +89,30 @@ impl FlashdTask {
             self.send_finish(MessageLevel::Fail, "Flashd parse TransferConfig failed");
             return false;
         };
-        self.buf.clear();
+        self.cleanup_spool();
+        if cfg.file_size > SPOOL_TO_DISK_THRESHOLD {
+            let _ = fs::create_dir_all(&self.tmp_dir);
+            let spool_path = self.tmp_dir.join(format!(
+                "hdcd_flashd_{}_{}_{}.img",
+                std::process::id(),
+                self.ctx.session_id,
+                self.ctx.channel_id
+            ));
+            let mut opts = OpenOptions::new();
+            opts.create(true).truncate(true).read(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            match opts.open(&spool_path) {
+                Ok(f) => self.spool_file = Some((spool_path, f)),
+                Err(e) => {
+                    self.send_finish(MessageLevel::Fail, &format!("Flashd spool open failed: {e}"));
+                    return false;
+                }
+            }
+        }
         self.config = cfg;
         let flags = FeatureFlagsUnion::default();
         self.ctx
@@ -81,33 +122,65 @@ impl FlashdTask {
 
     async fn handle_data(&mut self, payload: &[u8]) -> bool {
         let Ok(pld) = TransferPayload::decode_64byte_prefix(payload) else {
+            self.cleanup_spool();
             self.send_finish(MessageLevel::Fail, "Flashd invalid TransferPayload");
             return false;
         };
         let rest = &payload[PAYLOAD_PREFIX_RESERVE..];
         let take = (pld.compress_size as usize).min(rest.len());
-        self.buf.extend_from_slice(&rest[..take]);
-        let pct = (self.buf.len() as u64 * 100)
+        let chunk = &rest[..take];
+
+        if let Some((_, ref mut f)) = self.spool_file {
+            if !chunk.is_empty()
+                && f.seek(SeekFrom::Start(pld.index))
+                    .and_then(|_| f.write_all(chunk))
+                    .is_err()
+            {
+                self.cleanup_spool();
+                self.send_finish(MessageLevel::Fail, "Flashd spool write failed");
+                return false;
+            }
+        } else {
+            self.buf.extend_from_slice(chunk);
+        }
+        self.received_bytes = self.received_bytes.saturating_add(chunk.len() as u64);
+
+        let pct = (self.received_bytes.saturating_mul(100))
             .checked_div(self.config.file_size)
             .unwrap_or(100)
             .min(100) as u8;
         self.ctx
             .send_peer(HdcCommand::FlashdProgress as u16, vec![pct]);
 
-        if (self.buf.len() as u64) >= self.config.file_size || pld.uncompress_size == 0 {
-            let res = if self.config.function_name == hdc_proto::constants::CMDSTR_FLASHD_FLASH {
-                let args = split_command_to_args(&self.config.options);
-                let part = args
-                    .iter()
-                    .find(|a| *a != "-f")
-                    .map(String::as_str)
-                    .unwrap_or("system");
-                self.backend.flash_partition(part, &self.buf).await
+        if self.received_bytes >= self.config.file_size || pld.uncompress_size == 0 {
+            let is_flash = self.config.function_name == hdc_proto::constants::CMDSTR_FLASHD_FLASH;
+            let args = split_command_to_args(&self.config.options);
+            let part = args
+                .iter()
+                .find(|a| *a != "-f")
+                .cloned()
+                .unwrap_or_else(|| "system".to_string());
+
+            let res = if let Some((spool_path, file)) = self.spool_file.take() {
+                let _ = file.sync_data();
+                drop(file);
+                let r = if is_flash {
+                    self.backend.flash_partition_file(&part, &spool_path).await
+                } else {
+                    self.backend
+                        .update_package_file(&spool_path, &self.config.optional_name)
+                        .await
+                };
+                let _ = fs::remove_file(&spool_path);
+                r
+            } else if is_flash {
+                self.backend.flash_partition(&part, &self.buf).await
             } else {
                 self.backend
                     .update_package(&self.buf, &self.config.optional_name)
                     .await
             };
+            self.buf.clear();
             match res {
                 Ok(()) => self.send_finish(
                     MessageLevel::Ok,
@@ -161,6 +234,12 @@ impl FlashdTask {
         let mut pkt = vec![0u8, level as u8];
         pkt.extend_from_slice(msg.as_bytes());
         self.ctx.send_peer(HdcCommand::FlashdFinish as u16, pkt);
+    }
+}
+
+impl Drop for FlashdTask {
+    fn drop(&mut self) {
+        self.cleanup_spool();
     }
 }
 
@@ -236,7 +315,6 @@ mod tests {
             TaskEvent::SendPeer { command, .. } if *command == HdcCommand::FlashdBegin as u16
         )));
 
-        // The final data chunk completes the transfer and returns false.
         assert!(
             !task
                 .command_dispatch(HdcCommand::FlashdData as u16, &data_payload(b"hello"))
@@ -319,7 +397,6 @@ mod tests {
 
     #[test]
     fn flashd_output_strings_are_frozen() {
-        // `send_finish` payload layout is `[0, level, msg...]`.
         let (task, mut rx, _backend) = {
             let (tx, rx) = mpsc::unbounded_channel();
             let ctx = TaskContext::host_default(1, 2, false, tx);

@@ -1,13 +1,16 @@
 //! Pure-Rust OpenHarmony Device Connector daemon (`HdcDaemon` & `HdcDaemonBuilder`).
 
 use crate::app::DaemonAppTask;
-use crate::auth::{AuthStepOutcome, ChannelAuthNotifySink, DaemonAuthManager, DaemonAuthState};
+use crate::auth::{
+    AuthStepOutcome, ChannelAuthNotifySink, DaemonAuthManager, DaemonAuthState,
+    DeviceConnectValidationProvider,
+};
 use crate::flashd::FlashdTask;
 use crate::forward::create_daemon_forward_task;
 use crate::jdwp::{JdwpRegistry, TrackFilter};
 use crate::providers::{
-    AuthConfirmProvider, BmExecutor, FlashBackend, MemoryFlashBackend, MemoryPropertyStore,
-    StaticAuthConfirm, SystemOrSimBmExecutor, SystemPropertyProvider, UserPermit,
+    default_auth_confirm, default_flash_backend, AuthConfirmProvider, BmExecutor, FlashBackend,
+    MemoryPropertyStore, SystemOrSimBmExecutor, SystemPropertyProvider,
 };
 use crate::shell::ShellTask;
 use crate::transports::{serve_udp_discovery_responder, DaemonTcpListener};
@@ -97,7 +100,6 @@ impl DaemonMode {
                 mode.usb = false;
             }
             "" => {
-                // Emulator default: bridge when the platform provides it.
                 #[cfg(target_os = "linux")]
                 {
                     mode.bridge = true;
@@ -168,9 +170,6 @@ pub enum StartupPrivilege {
 
 /// Applies upstream startup security gates (`main.cpp:209-317`):
 /// the developer-mode gate, then `NeedDropRootPrivileges`.
-///
-/// The privilege path only runs when `const.debuggable` is present (OHOS device
-/// profile), so desktop/test processes are unaffected.
 pub fn apply_startup_security(
     props: &dyn SystemPropertyProvider,
 ) -> std::result::Result<StartupPrivilege, String> {
@@ -193,7 +192,6 @@ fn apply_privileges(
     if debuggable {
         match props.get_prop("persist.hdc.root").as_deref().map(str::trim) {
             Some("1") => {
-                // SAFETY: plain setuid(0) syscall; failure is logged as upstream does.
                 let rc = unsafe { libc::setuid(0) };
                 if rc != 0 {
                     log::error!("setuid(0) fail: {}", std::io::Error::last_os_error());
@@ -201,7 +199,6 @@ fn apply_privileges(
                 Ok(StartupPrivilege::KeptRoot)
             }
             Some("0") => {
-                // SAFETY: getuid has no preconditions.
                 if unsafe { libc::getuid() } == 0 {
                     drop_root_privileges()?;
                     Ok(StartupPrivilege::DroppedToShell)
@@ -225,8 +222,6 @@ fn apply_privileges(
     Ok(StartupPrivilege::Host)
 }
 
-/// `DropRootPrivileges` (`main.cpp:209-272`): groups `shell,log,readproc,file_manager`,
-/// then `setgid`/`setuid("shell")`, then SELinux `setcon("u:r:hdcd:s0")`.
 #[cfg(unix)]
 fn drop_root_privileges() -> std::result::Result<(), String> {
     use std::ffi::CString;
@@ -234,8 +229,6 @@ fn drop_root_privileges() -> std::result::Result<(), String> {
     const GROUPS: [&str; 4] = ["shell", "log", "readproc", "file_manager"];
 
     let user_c = CString::new(USER).map_err(|e| e.to_string())?;
-    // SAFETY: getpwnam returns a pointer into libc-managed storage; it is consumed
-    // immediately while the process is still single-threaded at startup.
     let pw = unsafe { libc::getpwnam(user_c.as_ptr()) };
     if pw.is_null() {
         return Err(format!(
@@ -245,16 +238,13 @@ fn drop_root_privileges() -> std::result::Result<(), String> {
     let mut gids: Vec<libc::gid_t> = Vec::with_capacity(GROUPS.len());
     for group in GROUPS {
         let name = CString::new(group).map_err(|e| e.to_string())?;
-        // SAFETY: see getpwnam above.
         let gr = unsafe { libc::getgrnam(name.as_ptr()) };
         if gr.is_null() {
             gids.push(!0 as libc::gid_t);
         } else {
-            // SAFETY: non-null group pointer from getgrnam.
             gids.push(unsafe { (*gr).gr_gid });
         }
     }
-    // SAFETY: gids is a valid contiguous array of `gid_t`.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let rc = unsafe { libc::setgroups(gids.len(), gids.as_ptr()) };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -265,9 +255,7 @@ fn drop_root_privileges() -> std::result::Result<(), String> {
             std::io::Error::last_os_error()
         ));
     }
-    // SAFETY: pw points to a valid passwd struct (checked non-null).
     let (uid, gid) = unsafe { ((*pw).pw_uid, (*pw).pw_gid) };
-    // SAFETY: standard credential syscalls.
     if unsafe { libc::setgid(gid) } != 0 {
         return Err(format!(
             "DropRootPrivileges fail, EXITING... setgid {USER}: {}",
@@ -285,11 +273,9 @@ fn drop_root_privileges() -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Best-effort SELinux `setcon` via `libselinux.so.1` without a hard link dependency.
 #[cfg(target_os = "linux")]
 fn try_setcon(label: &str) {
     use std::ffi::{c_char, CString};
-    // SAFETY: dlopen/dlsym with valid NUL-terminated names; failure yields null.
     unsafe {
         let lib = CString::new("libselinux.so.1").ok();
         let Some(lib) = lib else { return };
@@ -315,19 +301,16 @@ fn try_setcon(label: &str) {
 pub struct HdcDaemonConfig {
     pub tcp_bind_addr: Option<SocketAddr>,
     pub udp_discovery_port: Option<u16>,
-    /// Always-on LAN discovery switch (default `true` for `start_all`).
     pub udp_discovery_enabled: bool,
     pub known_hosts_path: PathBuf,
     pub sandbox_root: PathBuf,
     pub tmp_dir: PathBuf,
     pub jdwp_socket_path: Option<PathBuf>,
-    /// JDWP registry is on by default (`--jdwp-socket` is an override, not a switch).
     pub jdwp_enabled: bool,
     pub force_auth_enable: Option<bool>,
     pub dev_name: Option<String>,
     pub heartbeat_enabled: bool,
     pub mode: DaemonMode,
-    /// Explicit ephemeral/port override from `persist.hdc.port` or CLI.
     pub tcp_port: Option<u16>,
     pub uv_threads: usize,
     pub uart_device: Option<String>,
@@ -388,13 +371,11 @@ impl HdcDaemonBuilder {
         self
     }
 
-    /// Explicit UDP discovery bind port (0 selects an ephemeral test port).
     pub fn udp_discovery_port(mut self, port: u16) -> Self {
         self.config.udp_discovery_port = Some(port);
         self
     }
 
-    /// Enables/disables UDP discovery (`start_all` enables it by default).
     pub fn udp_discovery_enabled(mut self, enabled: bool) -> Self {
         self.config.udp_discovery_enabled = enabled;
         self
@@ -486,19 +467,22 @@ impl HdcDaemonBuilder {
             .unwrap_or_else(|| Arc::new(MemoryPropertyStore::new()));
         let confirm = self
             .confirm
-            .unwrap_or_else(|| Arc::new(StaticAuthConfirm::new(UserPermit::AllowOnce)));
+            .unwrap_or_else(|| default_auth_confirm(Arc::clone(&props)));
         let bm = self
             .bm
-            .unwrap_or_else(|| Arc::new(SystemOrSimBmExecutor::simulated()));
+            .unwrap_or_else(|| Arc::new(SystemOrSimBmExecutor::default()));
         let flash = self
             .flash
-            .unwrap_or_else(|| Arc::new(MemoryFlashBackend::default()));
+            .unwrap_or_else(|| default_flash_backend(Arc::clone(&props)));
         let jdwp = self.jdwp.unwrap_or_else(|| Arc::new(JdwpRegistry::new()));
         let mut auth = DaemonAuthManager::new(
             Arc::clone(&props),
             confirm,
             self.config.known_hosts_path.clone(),
-        );
+        )
+        .with_connect_validation(Arc::new(DeviceConnectValidationProvider::new(Arc::clone(
+            &props,
+        ))));
         auth.force_auth_enable = self.config.force_auth_enable;
         let (shutdown_tx, _) = watch::channel(false);
 
@@ -515,22 +499,14 @@ impl HdcDaemonBuilder {
     }
 }
 
-/// Forks the daemon into the background (`BackgroundRun`, `main.cpp:128-144`).
-///
-/// Returns `true` in the child (caller should re-exec with `-forkchild`) and
-/// `false` in the parent (caller should exit successfully). The child closes
-/// file descriptors 0..64, matching upstream.
 #[cfg(unix)]
 pub fn detach_background() -> std::io::Result<bool> {
-    // SAFETY: fork has no preconditions; the child only calls async-signal-safe
-    // `close` before re-exec and never touches Rust state that could be locked.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         return Err(std::io::Error::last_os_error());
     }
     if pid == 0 {
         for fd in 0..64 {
-            // SAFETY: closing arbitrary low descriptors is safe and matches upstream.
             unsafe {
                 libc::close(fd);
             }
@@ -541,12 +517,11 @@ pub fn detach_background() -> std::io::Result<bool> {
     }
 }
 
-/// Non-Unix platforms cannot fork; `-b` degrades to foreground execution.
 #[cfg(not(unix))]
 pub fn detach_background() -> std::io::Result<bool> {
     Ok(true)
 }
-/// Handle returned by [`HdcDaemon::start_all`].
+
 pub struct DaemonStartup {
     pub mode: DaemonMode,
     pub tcp_addr: Option<SocketAddr>,
@@ -555,14 +530,12 @@ pub struct DaemonStartup {
 }
 
 impl DaemonStartup {
-    /// Aborts all listener tasks (shutdown is normally driven through `HdcDaemon::shutdown`).
     pub fn abort(&mut self) {
         for handle in self.handles.drain(..) {
             handle.abort();
         }
     }
 
-    /// Waits for all listener tasks to finish after [`HdcDaemon::shutdown`].
     pub async fn join(mut self) {
         for handle in self.handles.drain(..) {
             let _ = handle.await;
@@ -587,8 +560,6 @@ impl TaskHandle {
         }
     }
 
-    /// Drops the command channel first (graceful task-loop exit / `stop()`), then
-    /// aborts after a short grace period if the task is stuck in an await.
     fn cancel(mut self) {
         self.tx.take();
         let abort = self.abort;
@@ -619,19 +590,14 @@ impl HdcDaemon {
         let _ = self.shutdown_tx.send(true);
     }
 
-    /// Shutdown watch receiver, used by the binary to wake on internal restarts.
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
     }
 
-    /// True when a task (e.g. `UnityRootrun`) requested a daemon re-exec
-    /// (`WantRestart`/`RestartDaemon`, `main.cpp:36-47,393-400`).
     pub fn want_restart(&self) -> bool {
         self.restart_requested.load(Ordering::SeqCst)
     }
 
-    /// Clears `known_hosts` when `persist.hdc.daemon.auth_cancel=true`
-    /// (`HdcDaemon::ClearKnownHosts`, `daemon.cpp:463-497`; called from `main.cpp:391`).
     pub fn clear_known_hosts(&self) {
         self.auth.clear_known_hosts_if_cancelled();
     }
@@ -645,9 +611,6 @@ impl HdcDaemon {
         })
     }
 
-    /// Starts the JDWP control socket unless explicitly disabled. `socket_path` is an
-    /// override; without it Linux binds `\0ohjpid-control` and other hosts use a
-    /// temp-directory filesystem socket.
     fn spawn_jdwp(self: &Arc<Self>) -> Option<PathBuf> {
         if !self.config.jdwp_enabled {
             return None;
@@ -660,7 +623,6 @@ impl HdcDaemon {
             let exposed = path.clone().unwrap_or_else(|| {
                 #[cfg(target_os = "linux")]
                 {
-                    // Abstract socket has no filesystem path.
                     PathBuf::from(format!("\0{JDWP_CONTROL_SOCKET_NAME}"))
                 }
                 #[cfg(not(target_os = "linux"))]
@@ -717,9 +679,6 @@ impl HdcDaemon {
         })
     }
 
-    /// Starts TCP (+ always-on UDP discovery & JDWP) and returns bound TCP address.
-    ///
-    /// Test-oriented helper: UDP discovery only starts when an explicit port is set.
     pub async fn start_tcp_listener(
         self: &Arc<Self>,
     ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
@@ -742,11 +701,6 @@ impl HdcDaemon {
         Ok((bound, handle))
     }
 
-    /// `HdcDaemon::InitMod` equivalent: brings up every transport selected by
-    /// `persist.hdc.mode*` / CLI overrides, plus the always-on JDWP control plane.
-    ///
-    /// TCP binds `0.0.0.0:${persist.hdc.port}` (0 => ephemeral), writes the actual
-    /// port back, and starts UDP discovery on 8710 unless configured otherwise.
     pub async fn start_all(self: &Arc<Self>) -> Result<DaemonStartup> {
         self.clear_known_hosts();
         let mode = self.config.mode;
@@ -769,7 +723,6 @@ impl HdcDaemon {
                 .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], port)));
             let listener = DaemonTcpListener::bind(bind_addr).await?;
             let bound = listener.local_addr();
-            // daemon_tcp.cpp:153-160 writes the actual (possibly ephemeral) port back.
             let _ = self
                 .props
                 .set_prop("persist.hdc.port", &bound.port().to_string());
@@ -785,7 +738,6 @@ impl HdcDaemon {
             log::debug!("TCP disabled; only JDWP/other transports will start");
         }
 
-        #[cfg(unix)]
         if mode.uart {
             let device = self
                 .config
@@ -796,6 +748,20 @@ impl HdcDaemon {
             let rx = self.shutdown_tx.subscribe();
             startup.handles.push(tokio::spawn(async move {
                 crate::transports::DaemonUartListener::serve_device(daemon, device, rx).await;
+            }));
+        }
+
+        #[cfg(unix)]
+        if crate::providers::is_device_profile() {
+            let cred = Arc::new(crate::daemon_aux::CredentialServer::default());
+            let cred_rx = self.shutdown_tx.subscribe();
+            startup.handles.push(tokio::spawn(async move {
+                if let Err(e) =
+                    cred.serve_listener(PathBuf::from(HDC_CREDENTIAL_SOCKET_PATH), cred_rx)
+                        .await
+                {
+                    log::debug!("credential socket listener unavailable: {e}");
+                }
             }));
         }
 
@@ -849,8 +815,6 @@ impl HdcDaemon {
         Ok(startup)
     }
 
-    /// Accepts a single connected `SessionTransport` (TCP, MockUSB, UART, Bridge) and serves it
-    /// until EOF or shutdown.
     pub async fn serve_transport(
         self: &Arc<Self>,
         mut transport: Box<dyn SessionTransport>,
@@ -859,8 +823,6 @@ impl HdcDaemon {
         let auth_enabled = self.auth.is_auth_enabled();
         let mut auth_state = DaemonAuthState::new(0, conn_type, auth_enabled);
         auth_state.dev_name = self.config.dev_name.clone();
-        // Publish the pre-dialog `[E000002]` notice while `PostUIConfirm` blocks
-        // (`daemon.cpp:617-624`).
         let (notify_tx, mut notify_rx) = mpsc::unbounded_channel();
         auth_state.notify = Some(Arc::new(ChannelAuthNotifySink { tx: notify_tx }));
 
@@ -942,7 +904,6 @@ impl HdcDaemon {
                     }
 
                     if cmd == HdcCommand::HeartbeatMsg as u16 {
-                        // daemon.cpp:1267-1273: parse and log only; the host answers.
                         if let Ok(hb) = HeartbeatMsg::decode_from(&payload) {
                             hb_count = hb.heartbeat_count;
                         } else {
@@ -954,11 +915,8 @@ impl HdcDaemon {
                         continue;
                     }
 
-                    // Control policy is evaluated before the auth gate, matching
-                    // daemon.cpp:1238-1247 (`isNotIntercepted = CheckControl(...)`).
                     let control_allowed = self.check_control(cmd);
 
-                    // Auth enforcement (`CheckAuthStatus` in `daemon.cpp:1120`)
                     if auth_state.auth_enabled && auth_state.auth_status != AuthType::Ok {
                         if !auth_state.auth_msg.is_empty() {
                             let _ = transport
@@ -979,7 +937,6 @@ impl HdcDaemon {
                         continue;
                     }
 
-                    // Control policy enforcement (`CheckControl` in `daemon.cpp:1072`)
                     if !control_allowed {
                         let _ = transport
                             .send_frame(&SessionFrame {
@@ -1089,7 +1046,6 @@ impl HdcDaemon {
             }
         }
 
-        // Channel/session teardown stops every spawned task, including JDWP trackers.
         for (_, task) in tasks.drain() {
             task.cancel();
         }
@@ -1123,7 +1079,8 @@ impl HdcDaemon {
             | HdcCommand::DirMode
             | HdcCommand::AppCheck
             | HdcCommand::AppData
-            | HdcCommand::AppUninstall => "persist.hdc.control.file",
+            | HdcCommand::AppUninstall
+            | HdcCommand::AppSideload => "persist.hdc.control.file",
 
             HdcCommand::ForwardInit
             | HdcCommand::ForwardCheck
@@ -1165,8 +1122,6 @@ impl HdcDaemon {
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<(u16, Vec<u8>)>();
         let spawned = match hcmd {
-            // Owned here (rather than in `UnityTask`) so the registry watch loop is
-            // cancelled with the channel: dropping `cmd_tx` closes `cmd_rx`.
             HdcCommand::JdwpTrack => {
                 let jdwp = Arc::clone(&self.jdwp);
                 let ctx_track = ctx.clone();
@@ -1186,7 +1141,6 @@ impl HdcDaemon {
                                 }
                             }
                         } => {}
-                        // Channel close / task cancellation drops the sender.
                         _ = cmd_rx.recv() => {}
                     }
                     ctx_track.finish();
@@ -1204,7 +1158,6 @@ impl HdcDaemon {
                 let props = Arc::clone(&self.props);
                 let jdwp = Arc::clone(&self.jdwp);
                 let sandbox_root = self.config.sandbox_root.clone();
-                // Rootrun restart parity (`daemon_unity.cpp:466-485` -> `main.cpp:393-400`).
                 let restart_cb = self.restart_callback();
                 let mut task = UnityTask::new(ctx, props, jdwp, sandbox_root, Some(restart_cb));
                 tokio::spawn(async move {
@@ -1246,7 +1199,8 @@ impl HdcDaemon {
             }
             HdcCommand::AppCheck | HdcCommand::AppData | HdcCommand::AppUninstall => {
                 let mut task =
-                    DaemonAppTask::new(ctx, Arc::clone(&self.bm), self.config.tmp_dir.clone());
+                    DaemonAppTask::new(ctx, Arc::clone(&self.bm), self.config.tmp_dir.clone())
+                        .with_properties(Arc::clone(&self.props));
                 tokio::spawn(async move {
                     while let Some((c, p)) = cmd_rx.recv().await {
                         if !task.command_dispatch(c, &p).await {
@@ -1278,7 +1232,8 @@ impl HdcDaemon {
             | HdcCommand::FlashdData
             | HdcCommand::FlashdErase
             | HdcCommand::FlashdFormat => {
-                let mut task = FlashdTask::new(ctx, Arc::clone(&self.flash));
+                let mut task = FlashdTask::new(ctx, Arc::clone(&self.flash))
+                    .with_tmp_dir(self.config.tmp_dir.clone());
                 tokio::spawn(async move {
                     while let Some((c, p)) = cmd_rx.recv().await {
                         if !task.command_dispatch(c, &p).await {

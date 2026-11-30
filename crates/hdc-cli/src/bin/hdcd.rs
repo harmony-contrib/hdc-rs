@@ -1,4 +1,5 @@
-//! Standalone pure-Rust OpenHarmony device daemon (`hdcd`) for testing and embedded targets.
+//! Standalone pure-Rust OpenHarmony device daemon (`hdcd`) for real devices, testing,
+//! and embedded targets.
 //!
 //! CLI surface mirrors upstream `src/daemon/main.cpp`: `-h/-v/-l/-u/-t/-i/-b/-forkchild`
 //! are handled by a small pre-parser with upstream stream/exit semantics; the existing
@@ -62,9 +63,10 @@ struct Args {
     #[arg(long, conflicts_with = "auth")]
     no_auth: bool,
 
-    /// Authorization policy when peer key is not yet in `known_hosts`
-    #[arg(long, value_enum, default_value_t = PermitChoice::AllowOnce)]
-    auth_permit: PermitChoice,
+    /// Override authorization policy when peer key is not yet in `known_hosts`
+    /// (defaults to `/system/bin/hdcd_user_permit` dialog on device, `allow-once` on desktop)
+    #[arg(long, value_enum)]
+    auth_permit: Option<PermitChoice>,
 
     /// Path to daemon `hdc_keys` / `known_hosts` file
     #[arg(long)]
@@ -112,8 +114,6 @@ struct ShortOptions {
 }
 
 fn daemon_usage() -> String {
-    // Exact upstream `DaemonUsage()` text (`main.cpp:146-164`); the `-i` line is
-    // compiled in only when UART support is available (all Unix builds here).
     let mut usage = String::from(
         "\n                         Harmony device connector daemon(HDCD) Usage: hdcd [options]...\n\n\n",
     );
@@ -132,14 +132,11 @@ fn daemon_usage() -> String {
 }
 
 fn unsupported_option(c: char) -> ! {
-    // `GetDaemonCommandlineOptions` default branch (`main.cpp:200-203`);
-    // `Base::PrintMessage` writes to stdout.
     println!("Option:{c} non-supported!");
     std::process::exit(0);
 }
 
 fn c_atoi(value: &str) -> i32 {
-    // C `atoi` semantics: optional sign, leading digits, otherwise 0.
     let trimmed = value.trim_start();
     let (negative, rest) = match trimmed.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -156,7 +153,6 @@ fn c_atoi(value: &str) -> i32 {
 
 fn parse_short_args(argv: &[String], passthrough: &mut Vec<String>) -> ShortOptions {
     let mut opts = ShortOptions::default();
-    // `-h`/`-v` are only special as the sole argument (`main.cpp:319-328`).
     if argv.len() == 2 {
         match argv[1].as_str() {
             "-h" => {
@@ -231,7 +227,6 @@ fn parse_short_args(argv: &[String], passthrough: &mut Vec<String>) -> ShortOpti
                     }
                     break;
                 }
-                // `-h/-v` only handle the sole-argument form; getopt reports them here.
                 other => unsupported_option(other),
             }
             pos += 1;
@@ -242,6 +237,29 @@ fn parse_short_args(argv: &[String], passthrough: &mut Vec<String>) -> ShortOpti
         println!("Background mode, persist.hdc.mode");
     }
     opts
+}
+
+struct HdcdLogger {
+    env: env_logger::Logger,
+}
+
+impl log::Log for HdcdLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.env.enabled(metadata)
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let msg = format!("[{}] {}", record.target(), record.args());
+        let _ = hdc_daemon::platform::try_hilog_print(record.level(), &msg);
+        self.env.log(record);
+    }
+
+    fn flush(&self) {
+        self.env.flush();
+    }
 }
 
 fn init_logger(level: Option<i32>) {
@@ -257,7 +275,11 @@ fn init_logger(level: Option<i32>) {
             _ => LevelFilter::Off,
         });
     }
-    let _ = builder.try_init();
+    let env = builder.build();
+    let max_lvl = env.filter();
+    if log::set_boxed_logger(Box::new(HdcdLogger { env })).is_ok() {
+        log::set_max_level(max_lvl);
+    }
 }
 
 async fn wait_shutdown_signal() {
@@ -310,7 +332,6 @@ async fn run_daemon(daemon: Arc<HdcDaemon>, print_addr: bool) -> (i32, bool) {
     let mut shutdown_rx = daemon.subscribe_shutdown();
     tokio::select! {
         _ = wait_shutdown_signal() => {}
-        // Internal restart requests (e.g. `UnityRootrun`) also end the run loop.
         _ = shutdown_rx.changed() => {}
     }
     let restart = daemon.want_restart();
@@ -368,7 +389,6 @@ fn main() {
         props.set_prop("const.product.name", name);
     }
 
-    // Developer-mode gate + root privilege drop (`main.cpp:209-317,359-372`).
     if let Err(msg) = apply_startup_security(props.as_ref()) {
         eprintln!("{msg}");
         std::process::exit(-1);
@@ -393,7 +413,6 @@ fn main() {
             eprintln!("Both TCP and USB are disable, cannot run continue");
             std::process::exit(-1);
         }
-        // Desktop extension: with no property store, keep the historical TCP default.
         mode = DaemonMode {
             tcp: true,
             ..DaemonMode::default()
@@ -405,8 +424,10 @@ fn main() {
         .daemon_mode(mode)
         .uv_threads(resolved.uv_threads)
         .jdwp_enabled(!args.no_jdwp)
-        .udp_discovery_enabled(!args.no_udp_discovery)
-        .auth_confirm(Arc::new(StaticAuthConfirm::new(args.auth_permit.into())));
+        .udp_discovery_enabled(!args.no_udp_discovery);
+    if let Some(permit) = args.auth_permit {
+        builder = builder.auth_confirm(Arc::new(StaticAuthConfirm::new(permit.into())));
+    }
 
     if let Some(addr) = args.tcp_addr {
         builder = builder.tcp_bind_addr(addr);
@@ -455,7 +476,6 @@ fn main() {
     let (code, restart) = runtime.block_on(run_daemon(Arc::clone(&daemon), args.print_addr));
     drop(runtime);
     if restart {
-        // `WantRestart` -> `RestartDaemon(false)` (`main.cpp:393-400`).
         reexec_hdcd(false);
     }
     std::process::exit(code);

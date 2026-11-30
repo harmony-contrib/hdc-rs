@@ -27,12 +27,30 @@ pub trait ActiveUserProvider: Send + Sync {
     fn active_user_id(&self) -> i32;
 }
 
-/// Host default: no account manager is available, so fall back to 100.
+/// Discovers the active OS account ID (`daemon_base.cpp:30-83`), probing `/mnt/debug/<uid>/debug_hap`
+/// on OpenHarmony devices and defaulting to `100` (`DEFAULT_USER_ID`) when unavailable.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultActiveUserProvider;
 
 impl ActiveUserProvider for DefaultActiveUserProvider {
     fn active_user_id(&self) -> i32 {
+        #[cfg(target_os = "linux")]
+        {
+            let debug_base = Path::new(DEBUG_BUNDLE_PATH);
+            if debug_base.is_dir() && !debug_base.join("100/debug_hap").exists() {
+                if let Ok(entries) = std::fs::read_dir(debug_base) {
+                    let mut uids: Vec<i32> = entries
+                        .filter_map(|e| e.ok())
+                        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+                        .filter(|&id| id >= 100 && debug_base.join(format!("{id}/debug_hap")).is_dir())
+                        .collect();
+                    uids.sort_unstable();
+                    if let Some(&first) = uids.first() {
+                        return first;
+                    }
+                }
+            }
+        }
         DEFAULT_USER_ID
     }
 }
@@ -48,26 +66,53 @@ impl ActiveUserProvider for StaticActiveUserProvider {
 }
 
 /// Resolves `<DEBUG_BUNDLE_PATH><user>/debug_hap/<bundle>`, rejecting a symlinked
-/// debug root and missing/unsafe bundles (`HdcDaemonBase::CheckBundlePath`).
+/// debug root and missing/unsafe bundles (`HdcDaemonBase::CheckBundlePath`), while
+/// falling back across active multi-user `/mnt/debug/<uid>/debug_hap/` accounts when
+/// using the default device debug root.
 pub fn resolve_bundle_path(sandbox_root: &Path, bundle: &str, user_id: i32) -> Option<PathBuf> {
-    let root = if sandbox_root.as_os_str().is_empty() {
+    if !check_bundle_name(bundle) {
+        return None;
+    }
+    let default_root = Path::new(hdc_proto::constants::SANDBOX_ROOT_DIR);
+    let is_device_default = sandbox_root.as_os_str().is_empty() || sandbox_root == default_root;
+    let primary_root = if is_device_default {
         PathBuf::from(format!("{DEBUG_BUNDLE_PATH}{user_id}/debug_hap/"))
     } else {
         sandbox_root.to_path_buf()
     };
-    match std::fs::symlink_metadata(&root) {
-        Ok(meta) if meta.file_type().is_symlink() => return None,
-        Ok(_) => {}
-        Err(_) => return None,
+
+    let check_candidate = |root: &Path| -> Option<PathBuf> {
+        match std::fs::symlink_metadata(root) {
+            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+        let target = root.join(bundle);
+        target.exists().then_some(target)
+    };
+
+    if let Some(found) = check_candidate(&primary_root) {
+        return Some(found);
     }
-    if !check_bundle_name(bundle) {
-        return None;
+
+    if is_device_default {
+        let debug_base = Path::new(DEBUG_BUNDLE_PATH);
+        if let Ok(entries) = std::fs::read_dir(debug_base) {
+            let mut uids: Vec<i32> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+                .filter(|&id| id != user_id && id >= 0)
+                .collect();
+            uids.sort_unstable();
+            for uid in uids {
+                let candidate_root = PathBuf::from(format!("{DEBUG_BUNDLE_PATH}{uid}/debug_hap/"));
+                if let Some(found) = check_candidate(&candidate_root) {
+                    return Some(found);
+                }
+            }
+        }
     }
-    let target = root.join(bundle);
-    if !target.exists() {
-        return None;
-    }
-    Some(target)
+    None
 }
 
 pub struct ShellTask {

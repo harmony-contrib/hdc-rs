@@ -100,6 +100,56 @@ pub struct NoopConnectValidationProvider;
 
 impl ConnectValidationProvider for NoopConnectValidationProvider {}
 
+/// Property- and file-backed enterprise connect-validation provider (`HdcValidation`),
+/// reading `persist.hdc.validation_status` (`0..=3`) and `/data/service/el1/public/hdc/hdc_enterprise_keys`
+/// (or `HDC_ENTERPRISE_KEYS_PATH`).
+pub struct DeviceConnectValidationProvider {
+    props: Arc<dyn SystemPropertyProvider>,
+    enterprise_keys_path: PathBuf,
+}
+
+impl DeviceConnectValidationProvider {
+    pub const DEFAULT_ENTERPRISE_KEYS_PATH: &'static str =
+        "/data/service/el1/public/hdc/hdc_enterprise_keys";
+
+    pub fn new(props: Arc<dyn SystemPropertyProvider>) -> Self {
+        let enterprise_keys_path = std::env::var("HDC_ENTERPRISE_KEYS_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(Self::DEFAULT_ENTERPRISE_KEYS_PATH));
+        Self {
+            props,
+            enterprise_keys_path,
+        }
+    }
+
+    pub fn with_keys_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.enterprise_keys_path = path.into();
+        self
+    }
+}
+
+impl ConnectValidationProvider for DeviceConnectValidationProvider {
+    fn status(&self) -> ConnectValidation {
+        let raw = self
+            .props
+            .get_prop("persist.hdc.validation_status")
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(0);
+        ConnectValidation::from_u8(raw)
+    }
+
+    fn is_valid_pubkey(&self, pubkey_pem: &str) -> bool {
+        let norm = pubkey_pem.trim();
+        if norm.is_empty() {
+            return false;
+        }
+        let Ok(content) = fs::read_to_string(&self.enterprise_keys_path) else {
+            return false;
+        };
+        content.contains(norm)
+    }
+}
+
 /// Sink used to emit `[E000002]` before the blocking user-permit decision.
 pub trait AuthNotifySink: Send + Sync {
     fn notify(&self, channel_id: u32, level: MessageLevel, msg: &str);

@@ -13,7 +13,7 @@ pub mod shell;
 pub mod transports;
 pub mod unity;
 
-pub use auth::{DaemonAuthManager, DaemonAuthState};
+pub use auth::{DaemonAuthManager, DaemonAuthState, DeviceConnectValidationProvider};
 pub use daemon::{
     apply_startup_security, default_known_hosts_path, detach_background, resolve_daemon_properties,
     DaemonMode, DaemonProperties, DaemonStartup, HdcDaemon, HdcDaemonBuilder, HdcDaemonConfig,
@@ -22,7 +22,9 @@ pub use daemon::{
 pub use daemon_aux::{CredentialServer, JdwpProcessRegistrar, SudoEnvSanitizer, UserPermitClient};
 pub use jdwp::{JdwpRegistry, TrackFilter};
 pub use providers::{
-    default_property_store, is_device_profile, AuthConfirmProvider, BmCallRecord, BmExecutor,
-    FlashBackend, MemoryFlashBackend, MemoryPropertyStore, StaticAuthConfirm,
-    SystemOrSimBmExecutor, SystemPropertyProvider, SystemPropertyStore, UserPermit,
+    default_auth_confirm, default_flash_backend, default_property_store, is_device_profile,
+    AuthConfirmProvider, BmCallRecord, BmExecutor, DeviceAuthConfirmProvider,
+    DeviceOrSimFlashBackend, FlashBackend, MemoryFlashBackend, MemoryPropertyStore,
+    StaticAuthConfirm, SystemOrSimBmExecutor, SystemPropertyProvider, SystemPropertyStore,
+    UserPermit,
 };
