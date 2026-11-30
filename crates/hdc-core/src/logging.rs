@@ -191,7 +191,7 @@ impl ServerLogWriter {
             } else {
                 self.log_path()
             };
-            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&target) {
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(target) {
                 let _ = file.write_all(line.as_bytes());
             }
             if !self.cfg.is_subserver && !self.rolling.load(Ordering::Relaxed) {
@@ -239,9 +239,7 @@ impl ServerLogWriter {
                 let _ = fs::remove_file(&cache_path);
             }
 
-            let has_data = fs::metadata(&main_path)
-                .map(|m| m.len() > 0)
-                .unwrap_or(false);
+            let has_data = fs::metadata(&main_path).is_ok_and(|m| m.len() > 0);
             if !has_data {
                 return;
             }
@@ -285,12 +283,12 @@ impl ServerLogWriter {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "hdc.log".to_string());
         let tgz_path = PathBuf::from(format!("{}.tgz", staged_path.display()));
-        if let Ok(out_file) = fs::File::create(&tgz_path) {
+        if let Ok(out_file) = fs::File::create(tgz_path) {
             let gz = GzEncoder::new(out_file, Compression::default());
             let mut tar = tar::Builder::new(gz);
             let _ = tar.append_path_with_name(&staged_path, &stem);
             let _ = tar.finish();
-            let _ = fs::remove_file(&staged_path);
+            let _ = fs::remove_file(staged_path);
         }
 
         // Flush `.hdc.cache.log` accumulated during compression into the new `hdc.log`.
@@ -306,7 +304,7 @@ impl ServerLogWriter {
                         }
                     }
                 }
-                let _ = fs::remove_file(&cache_path);
+                let _ = fs::remove_file(cache_path);
             }
             self.rolling.store(false, Ordering::Release);
         }
@@ -341,7 +339,7 @@ impl ServerLogWriter {
             if remaining <= max_cnt && total_bytes <= self.cfg.max_dir_size {
                 break;
             }
-            if fs::remove_file(&path).is_ok() {
+            if fs::remove_file(path).is_ok() {
                 remaining = remaining.saturating_sub(1);
                 total_bytes = total_bytes.saturating_sub(sz);
             }
@@ -442,7 +440,7 @@ impl log::Log for GlobalHdcLogger {
         if req > c_max && req > f_max {
             return;
         }
-        let msg = format!("{}", record.args());
+        let msg = record.args().to_string();
         let line = ServerLogWriter::format_log_entry(tag, record.target(), &msg);
         if req <= c_max && c_max > 0 {
             let _ = std::io::stderr().write_all(line.as_bytes());
@@ -550,7 +548,7 @@ mod tests {
         assert!(w1.log_path().exists());
 
         // Second server startup rolls previous `hdc.log` into `hdc-*.log.tgz`.
-        let w2 = ServerLogWriter::open_and_roll_startup(cfg.clone());
+        let w2 = ServerLogWriter::open_and_roll_startup(cfg);
         w2.log_line('I', "server", "second server boot");
 
         // Trigger size-based rotation twice; `max_file_count = 2` keeps at most 2 `.log.tgz`.

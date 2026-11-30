@@ -167,7 +167,6 @@ impl CredentialServer {
         }
         let _ = std::fs::remove_file(&socket_path);
         let listener = tokio::net::UnixListener::bind(&socket_path)?;
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660));
@@ -184,7 +183,7 @@ impl CredentialServer {
                 }
             }
         }
-        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_file(socket_path);
         Ok(())
     }
 }

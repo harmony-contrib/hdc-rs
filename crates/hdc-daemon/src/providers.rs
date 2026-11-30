@@ -121,8 +121,8 @@ mod begetutil_dyn {
                 let s = libc::dlsym(handle, c"SetParameter".as_ptr());
                 if !g.is_null() && !s.is_null() {
                     return Some(BegetApi {
-                        get_param: std::mem::transmute(g),
-                        set_param: std::mem::transmute(s),
+                        get_param: std::mem::transmute::<*mut libc::c_void, GetParameterFn>(g),
+                        set_param: std::mem::transmute::<*mut libc::c_void, SetParameterFn>(s),
                     });
                 }
             }
@@ -134,7 +134,7 @@ mod begetutil_dyn {
     pub fn get_parameter(key: &str) -> Option<String> {
         let api = api()?;
         let c_key = CString::new(key).ok()?;
-        let mut buf = [0 as c_char; 512];
+        let mut buf: [c_char; 512] = [0; 512];
         // SAFETY: `c_key` is NUL-terminated, `def` is NULL so unset keys return < 0,
         // and `buf` has capacity 512 bytes.
         let rc =
@@ -208,10 +208,8 @@ impl SystemPropertyProvider for SystemPropertyStore {
 
         #[cfg(target_os = "linux")]
         {
-            if let Some(ok) = begetutil_dyn::set_parameter(key, value) {
-                if ok {
-                    return true;
-                }
+            if begetutil_dyn::set_parameter(key, value) == Some(true) {
+                return true;
             }
             if let Ok(out) = std::process::Command::new("param")
                 .args(["set", key, value])
@@ -713,7 +711,7 @@ pub fn stage_device_ota_package(
 
     let cmd_file = updater_dir.join("command");
     let cmd_text = format!("--update_package=/data/updater/{safe_name}\n");
-    std::fs::write(&cmd_file, cmd_text.as_bytes())
+    std::fs::write(cmd_file, cmd_text.as_bytes())
         .map_err(|e| format!("write /data/updater/command failed: {e}"))?;
     crate::platform::sync_filesystems();
     let _ = props.set_prop("ohos.startup.powerctrl", "reboot,updater");

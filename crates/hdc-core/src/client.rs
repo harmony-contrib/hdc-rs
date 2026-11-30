@@ -1,7 +1,7 @@
 //! HDC channel client, remote task executor, hilog parser, and high-level third-party
 //! Rust SDK (`HdcClient`, `DirectSession`).
 
-use crate::config::{hdc_tmp_dir, parse_listen_host_port, uds_socket_path, RuntimeConfig};
+use crate::config::{hdc_tmp_dir, parse_listen_host_port, RuntimeConfig};
 use crate::crypto::{generate_legacy_keygen_pair, SessionKeyPair};
 use crate::instance::{check_server_running, kill_process, pid_file_path_in, ServerLockState};
 use crate::server::{pullup_server_with_options, read_channel_frame};
@@ -322,7 +322,7 @@ impl HdcChannelClient {
             } else {
                 #[cfg(unix)]
                 {
-                    let path = uds_socket_path();
+                    let path = crate::config::uds_socket_path();
                     match tokio::time::timeout(
                         attempt_timeout,
                         tokio::net::UnixStream::connect(&path),

@@ -3,8 +3,7 @@
 //! USB/UART/TCP session lifecycles.
 
 use crate::config::{
-    hdc_tmp_dir, log_level_from_env, parse_listen_host_port, uds_socket_path, EnvConfig, LogLevel,
-    RuntimeConfig,
+    hdc_tmp_dir, log_level_from_env, parse_listen_host_port, EnvConfig, LogLevel, RuntimeConfig,
 };
 use crate::crypto::{load_or_generate_session_keypair, SessionKeyPair};
 use crate::instance::clear_server_instance_files;
@@ -215,7 +214,7 @@ impl HdcServer {
         let (listener, bound_addr, uds_path) = if listen_str == UDS_STR {
             #[cfg(unix)]
             {
-                let path = uds_socket_path();
+                let path = crate::config::uds_socket_path();
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -259,7 +258,7 @@ impl HdcServer {
                     LOG_FILE_NAME.to_string()
                 };
                 let log_cfg = ServerLogConfig {
-                    tmp_dir: tmp_dir.clone(),
+                    tmp_dir,
                     log_file_name: log_name,
                     is_subserver: runtime.is_subserver,
                     max_file_size: MAX_LOG_FILE_SIZE,
@@ -1501,9 +1500,7 @@ impl HdcServer {
 }
 
 fn effective_server_file_log_level(runtime: &RuntimeConfig) -> LogLevel {
-    let is_bg = std::env::var(ENV_BACKGROUND_SERVER)
-        .map(|v| v == "1")
-        .unwrap_or(false);
+    let is_bg = std::env::var(ENV_BACKGROUND_SERVER).is_ok_and(|v| v == "1");
     if is_bg {
         if let Some(env_lvl) = log_level_from_env() {
             env_lvl

@@ -28,9 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn init_cli_logging(cfg: &RuntimeConfig) {
-    let is_bg = std::env::var(ENV_BACKGROUND_SERVER)
-        .map(|v| v == "1")
-        .unwrap_or(false);
+    let is_bg = std::env::var(ENV_BACKGROUND_SERVER).is_ok_and(|v| v == "1");
     let (console_level, file_level) = if cfg.is_server_mode || cfg.is_subserver {
         if is_bg {
             let fl = log_level_from_env().unwrap_or(if cfg.is_custom_loglevel {

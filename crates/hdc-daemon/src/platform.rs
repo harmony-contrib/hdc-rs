@@ -344,7 +344,7 @@ pub fn try_hilog_print(level: log::Level, message: &str) -> bool {
                     }
                     let sym = libc::dlsym(handle, c"HiLogPrint".as_ptr());
                     if !sym.is_null() {
-                        return Some(std::mem::transmute(sym));
+                        return Some(std::mem::transmute::<*mut libc::c_void, HiLogPrintFn>(sym));
                     }
                 }
                 None

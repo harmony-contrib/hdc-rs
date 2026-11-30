@@ -1152,8 +1152,8 @@ pub fn read_selinux_context(path: &Path) -> String {
         let n = unsafe {
             libc::lgetxattr(
                 c_path.as_ptr(),
-                b"security.selinux\0".as_ptr() as *const libc::c_char,
-                buf.as_mut_ptr() as *mut libc::c_void,
+                c"security.selinux".as_ptr(),
+                buf.as_mut_ptr().cast(),
                 buf.len(),
             )
         };
@@ -1192,8 +1192,8 @@ pub fn write_selinux_context(path: &Path, context: &str) {
         unsafe {
             let _ = libc::lsetxattr(
                 c_path.as_ptr(),
-                b"security.selinux\0".as_ptr() as *const libc::c_char,
-                val.as_ptr() as *const libc::c_void,
+                c"security.selinux".as_ptr(),
+                val.as_ptr().cast(),
                 val.len(),
                 0,
             );

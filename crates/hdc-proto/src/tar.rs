@@ -391,11 +391,11 @@ pub fn decompress_tar_to_dir(tar_path: &Path, dst_dir: &Path) -> Result<()> {
                 let _ = fs::remove_file(&target_path);
                 #[cfg(unix)]
                 {
-                    std::os::unix::fs::symlink(&link_target, &target_path)?;
+                    std::os::unix::fs::symlink(link_target, target_path)?;
                 }
                 #[cfg(windows)]
                 {
-                    let _ = std::os::windows::fs::symlink_file(&link_target, &target_path);
+                    let _ = std::os::windows::fs::symlink_file(link_target, target_path);
                 }
             }
             _ => {

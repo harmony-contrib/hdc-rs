@@ -171,7 +171,7 @@ impl FlashdTask {
                         .update_package_file(&spool_path, &self.config.optional_name)
                         .await
                 };
-                let _ = fs::remove_file(&spool_path);
+                let _ = fs::remove_file(spool_path);
                 r
             } else if is_flash {
                 self.backend.flash_partition(&part, &self.buf).await
