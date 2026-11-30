@@ -233,8 +233,8 @@ impl SystemPropertyProvider for SystemPropertyStore {
 /// True when the process is running on an OpenHarmony device profile.
 pub fn is_device_profile() -> bool {
     cfg!(target_os = "linux")
-        && (PathBuf::from("/data/service/el1/public").exists()
-            || PathBuf::from("/system/bin/param").exists()
+        && (Path::new("/data/service/el1/public").exists()
+            || Path::new("/system/bin/param").exists()
             || std::env::var_os("HDC_RS_DEVICE_PROFILE").is_some())
 }
 
@@ -453,7 +453,7 @@ impl BmExecutor for SystemOrSimBmExecutor {
                     target: pkg.clone(),
                 });
             }
-            if !self.force_simulate && PathBuf::from("/system/bin/bm").exists() {
+            if !self.force_simulate && Path::new("/system/bin/bm").exists() {
                 return run_bm_cli("install", &opts, "-p", &pkg).await;
             }
             (0, "install bundle successfully.".to_string())
@@ -475,7 +475,7 @@ impl BmExecutor for SystemOrSimBmExecutor {
                     target: pkg.clone(),
                 });
             }
-            if !self.force_simulate && PathBuf::from("/system/bin/bm").exists() {
+            if !self.force_simulate && Path::new("/system/bin/bm").exists() {
                 return run_bm_cli("uninstall", &opts, "-n", &pkg).await;
             }
             (0, "uninstall bundle successfully.".to_string())

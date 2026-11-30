@@ -252,11 +252,7 @@ impl ServerLogWriter {
                 .join(format!("{LOG_FILE_NAME_PREFIX}{ts}.log"));
             let mut seq = 1u32;
             while candidate.exists()
-                || self
-                    .cfg
-                    .tmp_dir
-                    .join(format!("{LOG_FILE_NAME_PREFIX}{ts}-{seq}{LOG_COMPRESS_SUFFIX}"))
-                    .exists()
+                || PathBuf::from(format!("{}.tgz", candidate.display())).exists()
             {
                 candidate = self
                     .cfg

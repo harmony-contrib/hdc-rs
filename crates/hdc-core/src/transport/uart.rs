@@ -538,7 +538,7 @@ mod win_serial {
                 let chunk = &data[offset..];
                 let ok = WriteFile(
                     comm,
-                    chunk.as_ptr(),
+                    chunk.as_ptr().cast(),
                     chunk.len() as u32,
                     &mut written,
                     &mut ov,
@@ -577,7 +577,13 @@ mod win_serial {
             let mut ov: OVERLAPPED = std::mem::zeroed();
             ov.hEvent = io_ev;
             let mut read_n: u32 = 0;
-            let ok = ReadFile(comm, buf.as_mut_ptr(), buf.len() as u32, &mut read_n, &mut ov);
+            let ok = ReadFile(
+                comm,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut read_n,
+                &mut ov,
+            );
             if ok == 0 {
                 let err = GetLastError();
                 if err != ERROR_IO_PENDING {
