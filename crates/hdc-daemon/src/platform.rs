@@ -367,7 +367,7 @@ pub fn try_hilog_print(level: log::Level, message: &str) -> bool {
             let _ = func(
                 3,
                 hilog_lvl,
-                0xD002_D13,
+                0x0D00_2D13,
                 c"HDC_LOG".as_ptr(),
                 c"%{public}s".as_ptr(),
                 c_msg.as_ptr(),
